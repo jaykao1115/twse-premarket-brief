@@ -102,21 +102,18 @@ def build_prompt_payload(
     )
 
 
-def generate_premarket_analysis(
-    settings: Settings,
-    target_date: str,
-    facts: dict[str, Any],
-    prev_review: dict[str, Any],
-    sheets: dict[str, Any],
-) -> dict[str, Any]:
-    """透過 Gemini REST API 執行盤前深度分析與紅隊檢核。"""
-    if not settings.gemini_api_key:
-        raise RuntimeError("缺少 GEMINI_API_KEY，無法呼叫 Gemini API（若僅做本地測試請加 --sample）")
+import time
 
-    prompt_text = build_prompt_payload(target_date, facts, prev_review, sheets)
+
+def _call_gemini_once(
+    api_key: str,
+    model_name: str,
+    prompt_text: str,
+    use_grounding: bool,
+) -> dict[str, Any]:
     endpoint = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+        f"{model_name}:generateContent?key={api_key}"
     )
     body: dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
@@ -125,7 +122,7 @@ def generate_premarket_analysis(
             "maxOutputTokens": 16384,
         },
     }
-    if settings.gemini_use_search_grounding:
+    if use_grounding:
         body["tools"] = [{"google_search": {}}]
 
     req = urllib.request.Request(
@@ -135,13 +132,72 @@ def generate_premarket_analysis(
         method="POST",
     )
     ctx = ssl.create_default_context()
-    try:
-        with urllib.request.urlopen(req, timeout=180, context=ctx) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Gemini API HTTP {exc.code}: {err_body[:500]}") from exc
+    with urllib.request.urlopen(req, timeout=180, context=ctx) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
+
+def generate_premarket_analysis(
+    settings: Settings,
+    target_date: str,
+    facts: dict[str, Any],
+    prev_review: dict[str, Any],
+    sheets: dict[str, Any],
+) -> dict[str, Any]:
+    """透過 Gemini REST API 執行盤前深度分析，支援多模型自動備援與搜尋配額降級。"""
+    if not settings.gemini_api_key:
+        raise RuntimeError("缺少 GEMINI_API_KEY，無法呼叫 Gemini API（若僅做本地測試請加 --sample）")
+
+    prompt_text = build_prompt_payload(target_date, facts, prev_review, sheets)
+    models = settings.gemini_models or (settings.gemini_model,)
+    grounding_modes = [True, False] if settings.gemini_use_search_grounding else [False]
+
+    errors_log: list[str] = []
+    payload: dict[str, Any] | None = None
+    used_model = ""
+
+    for model_name in models:
+        for use_grounding in grounding_modes:
+            mode_label = "with_search" if use_grounding else "no_search"
+            for attempt in (1, 2):
+                try:
+                    print(f"  -> 呼叫 Gemini 模型：{model_name} ({mode_label}, 第 {attempt} 次嘗試)...")
+                    payload = _call_gemini_once(
+                        settings.gemini_api_key, model_name, prompt_text, use_grounding
+                    )
+                    used_model = f"{model_name} ({mode_label})"
+                    break
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    msg = f"[{model_name}/{mode_label} #{attempt}] HTTP {exc.code}: {err_body[:1200]}"
+                    print(f"  ⚠️ {msg}")
+                    errors_log.append(msg)
+                    if exc.code == 404:
+                        # 模型不存在，直接跳下一個模型
+                        break
+                    if exc.code in (429, 503) and attempt == 1:
+                        # 短暫等待後重試一次；若仍限流則切換模式或下一組備援模型
+                        time.sleep(8)
+                        continue
+                    break
+                except Exception as exc:
+                    msg = f"[{model_name}/{mode_label} #{attempt}] {exc}"
+                    print(f"  ⚠️ {msg}")
+                    errors_log.append(msg)
+                    break
+            if payload is not None:
+                break
+            # 若 HTTP 404，無須再測同模型的 no_search
+            if errors_log and "HTTP 404:" in errors_log[-1]:
+                break
+        if payload is not None:
+            break
+
+    if payload is None:
+        raise RuntimeError(
+            "所有 Gemini 模型均呼叫失敗：\n" + "\n---\n".join(errors_log)
+        )
+
+    print(f"  ✅ Gemini 回應成功，使用模型：{used_model}")
     candidates = payload.get("candidates") or []
     if not candidates:
         raise RuntimeError(f"Gemini API 無回傳候選內容：{json.dumps(payload, ensure_ascii=False)[:400]}")
