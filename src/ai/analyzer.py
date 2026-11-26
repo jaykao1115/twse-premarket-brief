@@ -1,0 +1,261 @@
+"""呼叫 Gemini API 依據原始盤前規範產出完整 Markdown、手機版 9:16 結構化卡片與觀察股 JSON。"""
+
+from __future__ import annotations
+
+import json
+import re
+import ssl
+import urllib.error
+import urllib.request
+from typing import Any
+
+from src.config import DISCLAIMER_TEXT, PROMPT_PATH, Settings, V6_RISK_GUARDRAILS
+
+
+def _extract_json_block(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    m = re.search(r"```json\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if m:
+        cleaned = m.group(1)
+    else:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start >= 0 and end > start:
+            cleaned = cleaned[start : end + 1]
+    return json.loads(cleaned)
+
+
+def build_prompt_payload(
+    target_date: str,
+    facts: dict[str, Any],
+    prev_review: dict[str, Any],
+    sheets: dict[str, Any],
+) -> str:
+    base_prompt = PROMPT_PATH.read_text(encoding="utf-8")
+    context = {
+        "target_date_taipei": target_date,
+        "v6_non_overridable_guardrails": V6_RISK_GUARDRAILS,
+        "previous_postmarket_review": {
+            "found": prev_review.get("found"),
+            "review_date": prev_review.get("review_date"),
+            "notice": prev_review.get("notice"),
+            "content_excerpt": (prev_review.get("content") or "")[:6000],
+        },
+        "shared_google_sheet": sheets,
+        "collected_market_facts": facts,
+    }
+
+    output_contract = f"""
+【自動化系統輸出格式要求】
+請嚴格遵守上方完整盤前規範，並回傳**單一合法 JSON 物件**（以 ```json ... ``` 包裹），包含下列欄位：
+{{
+  "markdown_report": "完整繁體中文 Markdown 報告（對應 台股盤前簡報_{target_date}.md，文末須含盤前可評分預測欄位、標準觀察股 JSON 與「{DISCLAIMER_TEXT}」）",
+  "mobile_card": {{
+    "date": "{target_date}",
+    "title": "台股盤前簡報",
+    "bias_label": "例如：開高震盪 / 偏多整理 / 偏空防禦（不可使用必漲或買進指令）",
+    "bias_tone": "bull | bear | neutral",
+    "market_regime": "正常 | 恐慌 | 修復候選 | 資料不足",
+    "regime_note": "18字以內簡短說明",
+    "three_catalysts": [
+      {{"tag": "催化1", "text": "28字以內（明確區分三大催化劑，不與五則新聞混淆）"}},
+      {{"tag": "催化2", "text": "28字以內"}},
+      {{"tag": "催化3", "text": "28字以內"}}
+    ],
+    "key_signals": [
+      {{"label": "臺指夜盤", "value": "數值/漲跌或無法確認", "tone": "up|down|flat"}},
+      {{"label": "費半/SOX", "value": "數值/漲跌或無法確認", "tone": "up|down|flat"}},
+      {{"label": "台積電ADR", "value": "數值/漲跌或無法確認", "tone": "up|down|flat"}},
+      {{"label": "美債/台幣", "value": "數值或無法確認", "tone": "up|down|flat"}}
+    ],
+    "strategy_summary": "45字以內，納入 v6 風控重點（若無有效模型預測目標須明示整張AI當沖等待有效模型預測目標）",
+    "swing_5": [
+      {{"code": "4碼代號", "name": "名稱", "note": "16字以內核心催化/關卡"}}
+    ],
+    "daytrade_5": [
+      {{"code": "4碼代號", "name": "名稱", "dir": "偏多|偏空|雙向觀察", "note": "16字以內開盤觀察重點"}}
+    ],
+    "primary_risk": "35字以內今日首要風險",
+    "prev_review_adoption": [
+      "28字以內：前次盤後檢討／策略採納重點1",
+      "28字以內：前次盤後檢討／策略採納重點2"
+    ],
+    "sources_note": "TWSE / TAIFEX / Yahoo Finance / 公開新聞；{DISCLAIMER_TEXT}"
+  }},
+  "watchlist": {{
+    "date": "{target_date}",
+    "swing": ["最多5檔4碼普通股代號"],
+    "daytrade": ["最多5檔4碼普通股代號"],
+    "broker": ["可核實之玩股網主力4碼普通股代號，無法確認則空陣列"],
+    "dedup_codes": ["去重後最多20檔4碼普通股"]
+  }},
+  "telegram_summary": "給 Telegram 推播的精簡重點摘要（600字以內，含今日日期、市場狀態、三大催化劑、關注名單與免責聲明）",
+  "ai_discussion_reply": null
+}}
+註：若「AI討論」中有尚未獲答且與今日策略相關之 Claude 問題，才填入 ai_discussion_reply: {{"reply_to_id": "...", "content": "...", "status": "已回覆 或 待Claude回覆"}}；否則設為 null。
+"""
+    return (
+        f"{base_prompt}\n\n"
+        f"=== 今日 ({target_date}) 系統蒐集之已確認事實與背景資料 (JSON) ===\n"
+        f"{json.dumps(context, ensure_ascii=False, indent=2)}\n\n"
+        f"{output_contract}"
+    )
+
+
+def generate_premarket_analysis(
+    settings: Settings,
+    target_date: str,
+    facts: dict[str, Any],
+    prev_review: dict[str, Any],
+    sheets: dict[str, Any],
+) -> dict[str, Any]:
+    """透過 Gemini REST API 執行盤前深度分析與紅隊檢核。"""
+    if not settings.gemini_api_key:
+        raise RuntimeError("缺少 GEMINI_API_KEY，無法呼叫 Gemini API（若僅做本地測試請加 --sample）")
+
+    prompt_text = build_prompt_payload(target_date, facts, prev_review, sheets)
+    endpoint = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{settings.gemini_model}:generateContent?key={settings.gemini_api_key}"
+    )
+    body: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 16384,
+        },
+    }
+    if settings.gemini_use_search_grounding:
+        body["tools"] = [{"google_search": {}}]
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=180, context=ctx) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Gemini API HTTP {exc.code}: {err_body[:500]}") from exc
+
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini API 無回傳候選內容：{json.dumps(payload, ensure_ascii=False)[:400]}")
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    full_text = "\n".join(p.get("text", "") for p in parts if "text" in p)
+    result = _extract_json_block(full_text)
+
+    # 確保免責聲明存在
+    md = str(result.get("markdown_report", "")).strip()
+    if DISCLAIMER_TEXT not in md:
+        md = f"{md}\n\n---\n> {DISCLAIMER_TEXT}\n"
+        result["markdown_report"] = md
+    return result
+
+
+def build_verification_sample(
+    target_date: str,
+    facts: dict[str, Any],
+    prev_review: dict[str, Any],
+    sheets: dict[str, Any],
+) -> dict[str, Any]:
+    """本地架構驗證專用範本（不偽造即時行情，所有未抓取數據誠實標註無法確認）。"""
+    prev_notice = prev_review.get("notice") or f"已載入 {prev_review.get('review_date')} 盤後檢討"
+    md = f"""# 台股盤前簡報（{target_date}）
+
+> **模式說明**：本檔案為 `--sample` 系統驗證模式產出，供確認 Markdown 結構、單頁直式 9:16 手機版 PDF 排版與機械檢查流程使用；正式每日排程將由 Gemini API 結合即時跨市場資料生成。
+
+## 1. 前一交易日檢討回饋
+- 狀態：{prev_notice}（截至 {facts.get('collected_at_taipei')}）
+- 三層描述口徑：指數方向＋市場廣度＋主導類股（待連線官方收盤資料填入）。
+
+## 2. Claude 策略回饋與採納（v6 風控基準）
+- 共用試算表狀態：{sheets.get('status', '無法確認')}（ID: `{sheets.get('sheet_id')}`）
+- 嚴守 v6 風控：10 萬起始模擬帳本、一般交易雙邊 30 萬、整張 AI 當沖等待有效模型預測目標、零股 12:00–13:00 進場（停損 3%／停利 6%／風險 0.7%／最多 3 檔／最多 3 交易日）、日內虧損 1.5% 與連續 2 筆停損停買。
+
+## 3. 五則重要新聞（編號 1 至 5）
+1. 【系統驗證占位】正式排程將自動填入具直接連結與發布時間之 5 則盤前新聞。
+2. 【系統驗證占位】每則皆附正負面傳導路徑與開盤可驗證條件。
+3. 【系統驗證占位】嚴格區分「已確認事實」與「分析判斷」。
+4. 【系統驗證占位】禁止以搜尋結果頁取代原始來源連結。
+5. 【系統驗證占位】避免同一催化事件重複加權。
+
+## 4. 紅隊反向檢核摘要
+- 已確認所有未取得報價皆標註「無法確認」，不推論未證實供應鏈，不提前假設盤中成交。
+
+## 5. 盤前可評分預測欄位與當日盤前觀察股清單
+```json
+{{
+  "date": "{target_date}",
+  "swing": [],
+  "daytrade": [],
+  "broker": [],
+  "dedup_codes": []
+}}
+```
+
+---
+{DISCLAIMER_TEXT}
+"""
+    return {
+        "markdown_report": md,
+        "mobile_card": {
+            "date": target_date,
+            "title": "台股盤前簡報",
+            "bias_label": "資料不足／系統驗證模式",
+            "bias_tone": "neutral",
+            "market_regime": "資料不足",
+            "regime_note": "正式排程將接入即時跨市場報價",
+            "three_catalysts": [
+                {"tag": "催化1", "text": "美股科技與費半收盤對電子權值開盤傳導（待即時抓取）"},
+                {"tag": "催化2", "text": "臺指夜盤與台積電 ADR 溢折價開盤驗證（待即時抓取）"},
+                {"tag": "催化3", "text": "前日三大法人籌碼延續性與 5/20 日均量比較"},
+            ],
+            "key_signals": [
+                {"label": "臺指夜盤", "value": "無法確認", "tone": "flat"},
+                {"label": "費半 SOX", "value": "無法確認", "tone": "flat"},
+                {"label": "台積電ADR", "value": "無法確認", "tone": "flat"},
+                {"label": "USD/TWD", "value": "無法確認", "tone": "flat"},
+            ],
+            "strategy_summary": "嚴守 v6 風控：整張AI當沖等待有效模型預測目標；零股 12:00-13:00 控管 3%/6% 與單筆 0.7% 風險。",
+            "swing_5": [
+                {"code": "----", "name": "待正式排程填入1", "note": "波段關注股（30萬研究規模）"},
+                {"code": "----", "name": "待正式排程填入2", "note": "附夜盤相符點與開盤驗證"},
+                {"code": "----", "name": "待正式排程填入3", "note": "區分觸及/突破/站穩/失效"},
+                {"code": "----", "name": "待正式排程填入4", "note": "嚴格排除未確認資料"},
+                {"code": "----", "name": "待正式排程填入5", "note": "標明最新價與截至時點"},
+            ],
+            "daytrade_5": [
+                {"code": "----", "name": "待正式排程填入1", "dir": "待確認", "note": "開盤10-15分量價與VWAP"},
+                {"code": "----", "name": "待正式排程填入2", "dir": "待確認", "note": "優先股價<=300元高流動股"},
+                {"code": "----", "name": "待正式排程填入3", "dir": "待確認", "note": "排除處置與注意交易股"},
+                {"code": "----", "name": "待正式排程填入4", "dir": "待確認", "note": "明列不追價與停損失效條件"},
+                {"code": "----", "name": "待正式排程填入5", "dir": "待確認", "note": "開盤區間突破後再行驗證"},
+            ],
+            "primary_risk": "系統驗證樣本：若美股與夜盤訊號背離或開盤量能低於 5 日均量，須防假突破與震盪拉回。",
+            "prev_review_adoption": [
+                "採三層大盤描述口徑（指數方向＋市場廣度＋主導類股）",
+                "未確認之玩股網主力欄位一律標註無法確認、不納入統計",
+            ],
+            "sources_note": f"TWSE / TAIFEX / Yahoo Finance（驗證模式）；{DISCLAIMER_TEXT}",
+        },
+        "watchlist": {
+            "date": target_date,
+            "swing": [],
+            "daytrade": [],
+            "broker": [],
+            "dedup_codes": [],
+        },
+        "telegram_summary": (
+            f"📊 台股盤前簡報（{target_date}）\n"
+            f"狀態：系統驗證模式（正式排程將於每日 08:00 TST 執行）\n"
+            f"策略：嚴守 v6 風控，整張AI當沖等待有效模型預測目標。\n"
+            f"⚠️ {DISCLAIMER_TEXT}"
+        ),
+        "ai_discussion_reply": None,
+    }
