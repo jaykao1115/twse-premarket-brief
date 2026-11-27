@@ -1,6 +1,6 @@
 # 台股盤前分析簡報（twse-premarket-brief）
 
-每日週一至週五 **08:00（台灣時間 UTC+8）** 透過 GitHub Actions 自動執行，彙整跨市場夜盤／美股數據、前一交易日盤後檢討與共用策略表單，產出：
+每日週一至週五 **07:00（台灣時間 UTC+8）** 透過 GitHub Actions 自動執行，彙整跨市場夜盤／美股數據、前一交易日盤後檢討與共用策略表單，產出：
 1. 完整分析報告：`reports/YYYY-MM-DD/台股盤前簡報_YYYY-MM-DD.md`
 2. 單頁直式 9:16 手機版 PDF：`reports/YYYY-MM-DD/台股盤前簡報_YYYY-MM-DD_手機版.pdf`（經機械檢查、文字層檢查與轉圖目視尺寸檢查）
 3. 標準觀察股清單：`reports/YYYY-MM-DD/watchlist_YYYY-MM-DD.json`
