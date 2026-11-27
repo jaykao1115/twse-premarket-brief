@@ -22,7 +22,12 @@ def _extract_json_block(text: str) -> dict[str, Any]:
         end = cleaned.rfind("}")
         if start >= 0 and end > start:
             cleaned = cleaned[start : end + 1]
-    return json.loads(cleaned)
+    try:
+        return json.loads(cleaned, strict=False)
+    except json.JSONDecodeError:
+        # 修正模型於 Markdown 字串內未雙重跳脫的單斜線（例如 \$、\_、\(）
+        sanitized = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", cleaned)
+        return json.loads(sanitized, strict=False)
 
 
 def build_prompt_payload(
@@ -115,12 +120,16 @@ def _call_gemini_once(
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{model_name}:generateContent?key={api_key}"
     )
+    gen_cfg: dict[str, Any] = {
+        "temperature": 0.2,
+        "maxOutputTokens": 16384,
+    }
+    if not use_grounding:
+        gen_cfg["responseMimeType"] = "application/json"
+
     body: dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 16384,
-        },
+        "generationConfig": gen_cfg,
     }
     if use_grounding:
         body["tools"] = [{"google_search": {}}]
