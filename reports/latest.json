@@ -1,0 +1,19 @@
+{
+  "date": "2026-11-28",
+  "markdown": "2026-11-28/台股盤前簡報_2026-11-28.md",
+  "pdf": "2026-11-28/台股盤前簡報_2026-11-28_手機版.pdf",
+  "watchlist": "2026-11-28/watchlist_2026-11-28.json",
+  "verified": {
+    "passed": true,
+    "file_size_bytes": 443693,
+    "page_count": 1,
+    "dimensions_pt": "337.92x600.0",
+    "dom_overflow_px": 0,
+    "text_layer_checked": true,
+    "preview_png": {
+      "width_px": 900,
+      "height_px": 1600
+    },
+    "errors": []
+  }
+}
