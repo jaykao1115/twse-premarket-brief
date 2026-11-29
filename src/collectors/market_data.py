@@ -17,7 +17,13 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from typing import Any
 
-from src.config import TAIPEI_TZ, US_EASTERN_TZ, taipei_now
+from src.config import (
+    KNOWN_FINANCIAL_CODES,
+    NON_FINANCIAL_28_58_EXCEPTIONS,
+    TAIPEI_TZ,
+    US_EASTERN_TZ,
+    taipei_now,
+)
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -42,6 +48,19 @@ CROSS_MARKET_SYMBOLS: list[dict[str, str]] = [
     {"symbol": "CL=F", "name": "WTI 原油期貨", "category": "Commodity"},
     {"symbol": "GC=F", "name": "黃金期貨", "category": "Commodity"},
 ]
+
+FINMIND_US_MAP: dict[str, str] = {
+    "SOXX": "SOXX",
+    "QQQ": "QQQ",
+    "TSM": "TSM",
+    "UMC": "UMC",
+    "NVDA": "NVDA",
+    "AMD": "AMD",
+    "AVGO": "AVGO",
+    "MU": "MU",
+    "AAPL": "AAPL",
+    "^GSPC": "SPY",
+}
 
 NEWS_FEEDS: list[tuple[str, str]] = [
     (
@@ -74,12 +93,38 @@ def _parse_num(val: Any) -> float | None:
     if val is None:
         return None
     s = str(val).replace(",", "").replace("%", "").replace("+", "").strip()
-    if not s or s in {"--", "-", "N/A", "null"}:
+    if not s or s in {"--", "-", "N/A", "null", "X", "除息", "除權"}:
         return None
     try:
         return float(s)
     except ValueError:
         return None
+
+
+def _roc_to_iso(raw_date: str) -> str | None:
+    """轉換民國年日期（如 115/11/27 或 115.11.27）為 YYYY-MM-DD。"""
+    s = str(raw_date or "").strip()
+    m = re.match(r"^(\d{2,3})[./-](\d{1,2})[./-](\d{1,2})$", s)
+    if not m:
+        return None
+    y = int(m.group(1)) + 1911
+    return f"{y:04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+
+
+def _is_financial_code(code: str) -> bool:
+    if code in NON_FINANCIAL_28_58_EXCEPTIONS:
+        return False
+    if code in KNOWN_FINANCIAL_CODES:
+        return True
+    return code[:2] in {"28", "58"}
+
+
+def _is_common_code(code: str) -> bool:
+    if not re.match(r"^[1-9]\d{3}$", code):
+        return False
+    if code.startswith("91"):
+        return False
+    return True
 
 
 def _fmt_timestamps(epoch: int | float | None) -> dict[str, str]:
@@ -98,50 +143,93 @@ def _fmt_timestamps(epoch: int | float | None) -> dict[str, str]:
     }
 
 
-def fetch_yahoo_quote(symbol_info: dict[str, str]) -> dict[str, Any]:
+def check_taiwan_trading_day(
+    target_date: str,
+    known_holidays: set[str] | None = None,
+) -> dict[str, Any]:
+    """檢查目標日期是否為台灣股市交易日（排除週末與已知國定假日）。"""
+    dt = datetime.strptime(target_date, "%Y-%m-%d")
+    weekday = dt.weekday()
+    is_weekend = weekday >= 5
+    holidays = known_holidays or set()
+    is_holiday = target_date in holidays
+    is_trading_day = not (is_weekend or is_holiday)
+    if is_weekend:
+        reason = "週末休市"
+    elif is_holiday:
+        reason = "國定假日休市"
+    else:
+        reason = "正常交易日"
+    return {
+        "target_date": target_date,
+        "weekday": weekday,
+        "is_weekend": is_weekend,
+        "is_holiday": is_holiday,
+        "is_trading_day": is_trading_day,
+        "reason": reason,
+    }
+
+
+def fetch_finmind_us_quote(
+    symbol_info: dict[str, str],
+    target_date: str,
+    token: str = "",
+) -> dict[str, Any]:
+    """FinMind v4 USStockPrice 備援（嚴格限制 end_date < target_date 杜絕前視偏差）。"""
     sym = symbol_info["symbol"]
-    encoded = urllib.parse.quote(sym, safe="")
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval=1d&range=5d"
-    base = {
+    fm_sym = FINMIND_US_MAP.get(sym, sym)
+    target_dt = datetime.strptime(target_date, "%Y-%m-%d")
+    end_iso = (target_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_iso = (target_dt - timedelta(days=14)).strftime("%Y-%m-%d")
+
+    params = {
+        "dataset": "USStockPrice",
+        "data_id": fm_sym,
+        "start_date": start_iso,
+        "end_date": end_iso,
+    }
+    if token:
+        params["token"] = token
+    url = f"https://api.finmindtrade.com/api/v4/data?{urllib.parse.urlencode(params)}"
+
+    base: dict[str, Any] = {
         "symbol": sym,
         "name": symbol_info["name"],
         "category": symbol_info["category"],
-        "source": "Yahoo Finance",
-        "source_url": f"https://finance.yahoo.com/quote/{encoded}",
+        "source": "FinMind USStockPrice (fallback)",
+        "source_url": f"https://api.finmindtrade.com/api/v4/data?dataset=USStockPrice&data_id={fm_sym}",
     }
+    if fm_sym != sym:
+        base["fallback_proxy"] = fm_sym
+
     try:
-        data = _http_get_json(url, timeout=15)
-        result = (data.get("chart", {}).get("result") or [None])[0]
-        if not result:
-            raise ValueError("empty chart result")
-        meta = result.get("meta", {})
-        price = _parse_num(meta.get("regularMarketPrice"))
-        prev_close = _parse_num(meta.get("chartPreviousClose") or meta.get("previousClose"))
+        payload = _http_get_json(url, timeout=15)
+        rows = payload.get("data") or []
+        valid_rows = [
+            r for r in rows
+            if str(r.get("date", "")) < target_date and _parse_num(r.get("close")) is not None
+        ]
+        valid_rows.sort(key=lambda r: str(r.get("date", "")))
+        if len(valid_rows) < 2:
+            raise ValueError(f"FinMind USStockPrice returned insufficient bars (<2) for {fm_sym}")
+        prev_row = valid_rows[-2]
+        last_row = valid_rows[-1]
+        price = _parse_num(last_row.get("close"))
+        prev_close = _parse_num(prev_row.get("close"))
         change = (price - prev_close) if (price is not None and prev_close is not None) else None
         change_pct = (change / prev_close * 100.0) if (change is not None and prev_close) else None
-        market_time = meta.get("regularMarketTime")
-        ts = _fmt_timestamps(market_time)
-
-        # 判別報價狀態
-        state = str(meta.get("marketState", "")).upper()
-        if state in {"CLOSED", "POST", "POSTPOST", "PRE", "PREPRE"}:
-            quote_status = "已收盤"
-        elif state == "REGULAR":
-            quote_status = "即時/盤中延遲"
-        else:
-            quote_status = "延遲/待核實"
-
+        last_date = str(last_row.get("date", ""))
         return {
             **base,
             "price": round(price, 4) if price is not None else None,
             "prev_close": round(prev_close, 4) if prev_close is not None else None,
             "change": round(change, 4) if change is not None else None,
             "change_pct": round(change_pct, 2) if change_pct is not None else None,
-            "currency": meta.get("currency", ""),
-            "quote_status": quote_status,
-            "as_of_us_eastern": ts["us_eastern"],
-            "as_of_taipei": ts["taipei"],
-            "post_market_price": _parse_num(meta.get("postMarketPrice")),
+            "currency": "USD",
+            "quote_status": "已收盤",
+            "as_of_us_eastern": f"{last_date} 16:00 EST",
+            "as_of_taipei": f"{last_date} (美股收盤/FinMind)",
+            "post_market_price": None,
         }
     except Exception as exc:
         return {
@@ -157,15 +245,112 @@ def fetch_yahoo_quote(symbol_info: dict[str, str]) -> dict[str, Any]:
         }
 
 
+def fetch_yahoo_quote(
+    symbol_info: dict[str, str],
+    target_date: str | None = None,
+    finmind_token: str = "",
+) -> dict[str, Any]:
+    """抓取 Yahoo Finance 1 日收盤變動（以 closes[-2] 修正 chartPreviousClose 5日誤差，並支援 query2 與 FinMind 備援）。"""
+    sym = symbol_info["symbol"]
+    encoded = urllib.parse.quote(sym, safe="")
+    urls = [
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval=1d&range=5d",
+        f"https://query2.finance.yahoo.com/v8/finance/chart/{encoded}?interval=1d&range=5d",
+    ]
+    base = {
+        "symbol": sym,
+        "name": symbol_info["name"],
+        "category": symbol_info["category"],
+        "source": "Yahoo Finance",
+        "source_url": f"https://finance.yahoo.com/quote/{encoded}",
+    }
+
+    last_exc: Exception | None = None
+    for url in urls:
+        try:
+            data = _http_get_json(url, timeout=15)
+            result = (data.get("chart", {}).get("result") or [None])[0]
+            if not result:
+                raise ValueError("empty chart result")
+            meta = result.get("meta", {})
+            quote_list = result.get("indicators", {}).get("quote") or [{}]
+            raw_closes = (quote_list[0] or {}).get("close") or []
+            closes = [float(c) for c in raw_closes if _parse_num(c) is not None]
+
+            price = _parse_num(meta.get("regularMarketPrice"))
+            if price is None and closes:
+                price = closes[-1]
+
+            # 修正 Yahoo range=5d 下 chartPreviousClose 為 5 日前收盤價之問題
+            if len(closes) >= 2:
+                prev_close = closes[-2]
+            else:
+                prev_close = _parse_num(meta.get("previousClose") or meta.get("chartPreviousClose"))
+
+            change = (price - prev_close) if (price is not None and prev_close is not None) else None
+            change_pct = (change / prev_close * 100.0) if (change is not None and prev_close) else None
+            market_time = meta.get("regularMarketTime")
+            ts = _fmt_timestamps(market_time)
+
+            state = str(meta.get("marketState", "")).upper()
+            if state in {"CLOSED", "POST", "POSTPOST", "PRE", "PREPRE"}:
+                quote_status = "已收盤"
+            elif state == "REGULAR":
+                quote_status = "即時/盤中延遲"
+            else:
+                quote_status = "延遲/待核實"
+
+            return {
+                **base,
+                "price": round(price, 4) if price is not None else None,
+                "prev_close": round(prev_close, 4) if prev_close is not None else None,
+                "change": round(change, 4) if change is not None else None,
+                "change_pct": round(change_pct, 2) if change_pct is not None else None,
+                "currency": meta.get("currency", ""),
+                "quote_status": quote_status,
+                "as_of_us_eastern": ts["us_eastern"],
+                "as_of_taipei": ts["taipei"],
+                "post_market_price": _parse_num(meta.get("postMarketPrice")),
+            }
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    # Yahoo query1 & query2 皆失敗（如 HTTP 429）時，對支援標的自動改用 FinMind USStockPrice
+    if sym in FINMIND_US_MAP:
+        eff_date = target_date or taipei_now().strftime("%Y-%m-%d")
+        fm_res = fetch_finmind_us_quote(symbol_info, eff_date, token=finmind_token)
+        if fm_res.get("price") is not None:
+            fm_res["yahoo_error"] = str(last_exc)
+            return fm_res
+
+    return {
+        **base,
+        "price": None,
+        "prev_close": None,
+        "change": None,
+        "change_pct": None,
+        "quote_status": "無法確認",
+        "as_of_us_eastern": "無法確認",
+        "as_of_taipei": "無法確認",
+        "error": str(last_exc) if last_exc else "unknown error",
+    }
+
+
 def fetch_twse_recent_fmtqik(target_dt: datetime) -> dict[str, Any]:
-    """抓取最近兩個月 TWSE FMTQIK，計算前一交易日大盤與 5 日／20 日均量基準。"""
+    """抓取最近三個月 TWSE FMTQIK，嚴格過濾 < target_date 計算前一交易日大盤與 5/20 日均量基準。"""
+    target_iso = target_dt.strftime("%Y-%m-%d")
     rows: list[dict[str, Any]] = []
     seen_dates: set[str] = set()
 
-    # 抓取當月與前一個月，確保跨月初時仍有足夠 20 個交易日
+    # 抓取當月與前兩個月（共 3 個月），確保農曆春節連假後仍有足夠 20 個交易日
+    m0 = target_dt.replace(day=1)
+    m1 = (m0 - timedelta(days=1)).replace(day=1)
+    m2 = (m1 - timedelta(days=1)).replace(day=1)
     month_anchors = [
         target_dt.strftime("%Y%m%d"),
-        (target_dt.replace(day=1) - timedelta(days=5)).strftime("%Y%m%d"),
+        m1.strftime("%Y%m%d"),
+        m2.strftime("%Y%m%d"),
     ]
     for anchor in month_anchors:
         url = f"https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?response=json&date={anchor}"
@@ -174,12 +359,12 @@ def fetch_twse_recent_fmtqik(target_dt: datetime) -> dict[str, Any]:
             if payload.get("stat") != "OK" or not payload.get("data"):
                 continue
             for r in payload["data"]:
-                raw_date = str(r[0]).strip()
-                m = re.match(r"^(\d{2,3})/(\d{1,2})/(\d{1,2})$", raw_date)
-                if not m:
+                iso_date = _roc_to_iso(str(r[0]).strip())
+                if not iso_date:
                     continue
-                y = int(m.group(1)) + 1911
-                iso_date = f"{y:04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+                # 盤前嚴格不變數：僅納入嚴格小於 target_date 之歷史交易日
+                if iso_date >= target_iso:
+                    continue
                 if iso_date in seen_dates:
                     continue
                 seen_dates.add(iso_date)
@@ -204,12 +389,17 @@ def fetch_twse_recent_fmtqik(target_dt: datetime) -> dict[str, Any]:
             "latest": None,
             "avg_5d_value_twd_billion": None,
             "avg_20d_value_twd_billion": None,
+            "taiex_ma20": None,
+            "recent_dates": [],
+            "trading_days_loaded": 0,
         }
 
     latest = rows[-1]
     values_bn = [r["trade_value_twd"] / 1e8 for r in rows if r["trade_value_twd"]]
+    taiex_vals = [r["taiex"] for r in rows if r["taiex"] is not None]
     avg_5d = round(sum(values_bn[-5:]) / len(values_bn[-5:]), 2) if len(values_bn) >= 5 else None
     avg_20d = round(sum(values_bn[-20:]) / len(values_bn[-20:]), 2) if len(values_bn) >= 20 else None
+    taiex_ma20 = round(sum(taiex_vals[-20:]) / 20.0, 2) if len(taiex_vals) >= 20 else None
     latest_val_bn = round(latest["trade_value_twd"] / 1e8, 2) if latest["trade_value_twd"] else None
 
     return {
@@ -222,18 +412,29 @@ def fetch_twse_recent_fmtqik(target_dt: datetime) -> dict[str, Any]:
         },
         "avg_5d_value_twd_billion": avg_5d,
         "avg_20d_value_twd_billion": avg_20d,
+        "taiex_ma20": taiex_ma20,
+        "recent_dates": [r["date"] for r in rows[-25:]],
         "trading_days_loaded": len(rows),
     }
 
 
-def fetch_twse_latest_t86_summary(target_dt: datetime) -> dict[str, Any]:
-    """回溯最近交易日抓取 TWSE T86 三大法人買賣超彙總與前十名。"""
-    cursor = target_dt
-    for _ in range(10):
-        if cursor.weekday() >= 5:
+def fetch_twse_latest_t86_summary(
+    target_dt: datetime,
+    anchor_date: str | None = None,
+) -> dict[str, Any]:
+    """回溯嚴格小於 target_dt 之最近交易日抓取 TWSE T86 三大法人買賣超彙總、完整 by_code 與前十名。"""
+    target_iso = target_dt.strftime("%Y-%m-%d")
+    if anchor_date and anchor_date < target_iso:
+        cursor = datetime.strptime(anchor_date, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ)
+    else:
+        cursor = target_dt - timedelta(days=1)
+
+    for _ in range(12):
+        if cursor.strftime("%Y-%m-%d") >= target_iso or cursor.weekday() >= 5:
             cursor -= timedelta(days=1)
             continue
         ymd = cursor.strftime("%Y%m%d")
+        iso = cursor.strftime("%Y-%m-%d")
         url = f"https://www.twse.com.tw/rwd/zh/fund/T86?response=json&date={ymd}&selectType=ALLBUT0999"
         try:
             payload = _http_get_json(url, timeout=18)
@@ -241,37 +442,83 @@ def fetch_twse_latest_t86_summary(target_dt: datetime) -> dict[str, Any]:
                 fields = [str(f).replace(" ", "") for f in payload.get("fields", [])]
                 idx_code = next((i for i, f in enumerate(fields) if "證券代號" in f), 0)
                 idx_name = next((i for i, f in enumerate(fields) if "證券名稱" in f), 1)
-                idx_foreign = next((i for i, f in enumerate(fields) if "外陸資買賣超股數" in f), -1)
+                idx_foreign_ex = next(
+                    (i for i, f in enumerate(fields) if "外陸資買賣超股數" in f and "不含" in f),
+                    next((i for i, f in enumerate(fields) if "外陸資買賣超股數" in f), -1),
+                )
+                idx_foreign_dealer = next(
+                    (i for i, f in enumerate(fields) if "外資自營商買賣超股數" in f),
+                    -1,
+                )
                 idx_trust = next((i for i, f in enumerate(fields) if "投信買賣超股數" in f), -1)
+                idx_dealer_total = next(
+                    (
+                        i for i, f in enumerate(fields)
+                        if "自營商買賣超股數" in f and "自行" not in f and "避險" not in f and "外資" not in f
+                    ),
+                    -1,
+                )
+                idx_dealer_self = next(
+                    (i for i, f in enumerate(fields) if "自營商買賣超股數(自行買賣)" in f),
+                    -1,
+                )
+                idx_dealer_hedge = next(
+                    (i for i, f in enumerate(fields) if "自營商買賣超股數(避險)" in f),
+                    -1,
+                )
                 idx_total = next((i for i, f in enumerate(fields) if "三大法人買賣超股數" in f), -1)
 
-                records = []
+                records: list[dict[str, Any]] = []
+                by_code: dict[str, dict[str, Any]] = {}
                 for r in payload["data"]:
                     code = str(r[idx_code]).strip()
-                    if not re.match(r"^[1-9]\d{3}$", code):
+                    if not _is_common_code(code):
                         continue
-                    total_shares = _parse_num(r[idx_total]) if idx_total >= 0 else 0.0
-                    foreign_shares = _parse_num(r[idx_foreign]) if idx_foreign >= 0 else 0.0
-                    trust_shares = _parse_num(r[idx_trust]) if idx_trust >= 0 else 0.0
-                    records.append(
-                        {
-                            "code": code,
-                            "name": str(r[idx_name]).strip(),
-                            "foreign_lots": round((foreign_shares or 0.0) / 1000.0, 1),
-                            "trust_lots": round((trust_shares or 0.0) / 1000.0, 1),
-                            "inst_total_lots": round((total_shares or 0.0) / 1000.0, 1),
-                        }
+                    f_ex = (_parse_num(r[idx_foreign_ex]) or 0.0) if idx_foreign_ex >= 0 else 0.0
+                    f_dlr = (_parse_num(r[idx_foreign_dealer]) or 0.0) if idx_foreign_dealer >= 0 else 0.0
+                    foreign_shares = f_ex + f_dlr
+                    trust_shares = (_parse_num(r[idx_trust]) or 0.0) if idx_trust >= 0 else 0.0
+                    if idx_dealer_total >= 0:
+                        dealer_shares = _parse_num(r[idx_dealer_total]) or 0.0
+                    else:
+                        d_s = (_parse_num(r[idx_dealer_self]) or 0.0) if idx_dealer_self >= 0 else 0.0
+                        d_h = (_parse_num(r[idx_dealer_hedge]) or 0.0) if idx_dealer_hedge >= 0 else 0.0
+                        dealer_shares = d_s + d_h
+                    total_shares = (
+                        (_parse_num(r[idx_total]) or 0.0)
+                        if idx_total >= 0
+                        else (foreign_shares + trust_shares + dealer_shares)
                     )
+                    name = str(r[idx_name]).strip()
+                    entry = {
+                        "code": code,
+                        "name": name,
+                        "foreign_net_shares": foreign_shares,
+                        "trust_net_shares": trust_shares,
+                        "dealer_net_shares": dealer_shares,
+                        "inst_total_net_shares": total_shares,
+                        "foreign_lots": round(foreign_shares / 1000.0, 1),
+                        "trust_lots": round(trust_shares / 1000.0, 1),
+                        "dealer_lots": round(dealer_shares / 1000.0, 1),
+                        "inst_total_lots": round(total_shares / 1000.0, 1),
+                    }
+                    by_code[code] = entry
+                    if not _is_financial_code(code):
+                        records.append(entry)
+
                 top_buy = sorted(records, key=lambda x: x["inst_total_lots"], reverse=True)[:10]
                 top_sell = sorted(records, key=lambda x: x["inst_total_lots"])[:10]
                 return {
                     "status": "已收盤",
-                    "date": payload.get("date", ymd),
+                    "date": iso,
+                    "raw_date": payload.get("date", ymd),
                     "source": "TWSE T86",
                     "source_url": "https://www.twse.com.tw/zh/trading/foreign/t86.html",
-                    "common_stock_count": len(records),
+                    "common_stock_count": len(by_code),
+                    "non_financial_stock_count": len(records),
                     "top_buy_10": top_buy,
                     "top_sell_10": top_sell,
+                    "by_code": by_code,
                 }
         except Exception:
             pass
@@ -283,37 +530,548 @@ def fetch_twse_latest_t86_summary(target_dt: datetime) -> dict[str, Any]:
         "source": "TWSE T86",
         "top_buy_10": [],
         "top_sell_10": [],
+        "by_code": {},
     }
 
 
-def fetch_taifex_night_futures() -> dict[str, Any]:
-    """嘗試抓取期交所近月臺指期／夜盤參考資料；若官方頁無法直接解析則誠實標註無法確認。"""
+def fetch_taifex_night_futures(target_date: str | None = None) -> dict[str, Any]:
+    """抓取期交所近月臺指期 (TX)、電子期 (TE)、台積電期貨 (CDF) 日夜盤資料，避免截斷並驗證日期新鮮度。"""
     url = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
     try:
         rows = _http_get_json(url, timeout=18)
         if not isinstance(rows, list):
             raise ValueError("unexpected TAIFEX payload")
-        tx_rows = [
-            r for r in rows
-            if str(r.get("Contract", "")).strip() in {"TX", "TE", "CDF"}
-        ]
-        if not tx_rows:
+
+        target_contracts = ("TX", "TE", "CDF")
+        grouped: dict[str, list[dict[str, Any]]] = {c: [] for c in target_contracts}
+        for r in rows:
+            c = str(r.get("Contract", "")).strip()
+            if c in grouped:
+                grouped[c].append(r)
+
+        selected: list[dict[str, Any]] = []
+        contracts_present: list[str] = []
+        for c in target_contracts:
+            c_rows = grouped[c]
+            if not c_rows:
+                continue
+            contracts_present.append(c)
+            # 同時保留最近到期之夜盤 (AfterMarket) 與日盤 (Regular) 各最多 2 筆，避免單一盤別擠掉夜盤
+            month_key = lambda x: str(x.get("ContractMonth(Week)", x.get("ContractMonth", ""))).strip()
+            after_rows = sorted(
+                [r for r in c_rows if str(r.get("TradingSession", "")).strip() == "AfterMarket"],
+                key=month_key,
+            )
+            regular_rows = sorted(
+                [r for r in c_rows if str(r.get("TradingSession", "")).strip() != "AfterMarket"],
+                key=month_key,
+            )
+            selected.extend(after_rows[:2] + regular_rows[:2])
+
+        if not selected:
             raise ValueError("no TX/TE/CDF contracts found")
+
+        parsed_dates: list[str] = []
+        for r in selected:
+            raw_d = str(r.get("Date", "")).strip()
+            if re.match(r"^\d{8}$", raw_d):
+                parsed_dates.append(f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}")
+            elif re.match(r"^\d{4}-\d{2}-\d{2}$", raw_d):
+                parsed_dates.append(raw_d)
+
+        latest_date = max(parsed_dates) if parsed_dates else None
+        is_stale = False
+        if target_date and latest_date:
+            try:
+                t_dt = datetime.strptime(target_date, "%Y-%m-%d")
+                l_dt = datetime.strptime(latest_date, "%Y-%m-%d")
+                days_diff = (t_dt - l_dt).days
+                is_stale = days_diff > 4 or days_diff < 0
+            except ValueError:
+                is_stale = False
+
+        has_after_market = any(
+            str(r.get("TradingSession", "")).strip() == "AfterMarket" for r in selected
+        )
+        status = "資料過期/待核實" if is_stale else "已收盤/官方 OpenAPI"
+
         return {
-            "status": "已收盤/官方 OpenAPI",
+            "status": status,
             "source": "TAIFEX OpenAPI DailyMarketReportFut",
             "source_url": "https://www.taifex.com.tw/cht/3/futDailyMarketReport",
-            "contracts": tx_rows[:12],
-            "note": "請核對 TradingSession 欄位區分 Regular(日盤) 與 AfterMarket(夜盤)，不同時點不得混比價差。",
+            "latest_date": latest_date,
+            "is_stale": is_stale,
+            "has_after_market": has_after_market,
+            "contracts_present": contracts_present,
+            "contracts": selected,
+            "note": "已依 TX/TE/CDF 分組保留近月日夜盤；請核對 TradingSession 欄位區分 Regular(日盤) 與 AfterMarket(夜盤)。",
         }
     except Exception as exc:
         return {
             "status": "無法確認",
             "source": "TAIFEX",
             "source_url": "https://www.taifex.com.tw/cht/3/futDailyMarketReport",
+            "latest_date": None,
+            "is_stale": True,
+            "has_after_market": False,
+            "contracts_present": [],
             "contracts": [],
             "error": str(exc),
         }
+
+
+def parse_mi_index_payload(payload: dict[str, Any], date_iso: str) -> dict[str, Any]:
+    """解析 TWSE MI_INDEX JSON（嚴格依標題比對表格，絕不使用 tables[-1]）。"""
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        return {"status": "無法確認", "date": date_iso, "stocks": {}, "breadth": {}}
+
+    tables = payload.get("tables") or []
+    stocks: dict[str, dict[str, Any]] = {}
+    breadth: dict[str, Any] = {}
+
+    for tbl in tables:
+        if not isinstance(tbl, dict):
+            continue
+        title = str(tbl.get("title", ""))
+        data = tbl.get("data") or []
+        if not data:
+            continue
+
+        if "漲跌證券數合計" in title:
+            # 取「股票」欄（通常 col 2；若只有 2 欄則取 col 1）
+            for row in data:
+                label = str(row[0]).strip()
+                val_str = str(row[2] if len(row) >= 3 else row[1]).strip()
+                m_pair = re.match(r"^([\d,]+)\(([\d,]+)\)$", val_str)
+                main_num = _parse_num(m_pair.group(1) if m_pair else val_str)
+                sub_num = _parse_num(m_pair.group(2)) if m_pair else None
+                if "上漲" in label:
+                    breadth["up"] = int(main_num) if main_num is not None else None
+                    breadth["limit_up"] = int(sub_num) if sub_num is not None else 0
+                elif "下跌" in label:
+                    breadth["down"] = int(main_num) if main_num is not None else None
+                    breadth["limit_down"] = int(sub_num) if sub_num is not None else 0
+                elif "持平" in label:
+                    breadth["flat"] = int(main_num) if main_num is not None else None
+
+        elif "每日收盤行情" in title:
+            for row in data:
+                if len(row) < 15:
+                    continue
+                code = str(row[0]).strip()
+                if not re.match(r"^\d{4}$", code):
+                    continue
+                close_px = _parse_num(row[8])
+                if close_px is None or close_px <= 0:
+                    continue
+                last_bid_px = _parse_num(row[11])
+                last_bid_vol = _parse_num(row[12])
+                last_ask_px = _parse_num(row[13])
+                last_ask_vol = _parse_num(row[14])
+
+                is_limit_up_lock = bool(
+                    last_bid_px is not None
+                    and last_bid_px > 0
+                    and (last_ask_px is None or last_ask_px <= 0 or (last_ask_vol is not None and last_ask_vol == 0))
+                )
+                is_limit_down_lock = bool(
+                    last_ask_px is not None
+                    and last_ask_px > 0
+                    and (last_bid_px is None or last_bid_px <= 0 or (last_bid_vol is not None and last_bid_vol == 0))
+                )
+
+                dir_raw = str(row[9])
+                chg_abs = _parse_num(row[10]) or 0.0
+                if "-" in dir_raw or "green" in dir_raw.lower():
+                    signed_chg = -abs(chg_abs)
+                elif "+" in dir_raw or "red" in dir_raw.lower():
+                    signed_chg = abs(chg_abs)
+                elif "X" in dir_raw.upper():
+                    signed_chg = 0.0
+                else:
+                    signed_chg = chg_abs
+
+                prev_est = close_px - signed_chg
+                ret_1d = (signed_chg / prev_est) if (prev_est and prev_est > 0 and "X" not in dir_raw.upper()) else None
+
+                stocks[code] = {
+                    "code": code,
+                    "name": str(row[1]).strip(),
+                    "volume_shares": _parse_num(row[2]) or 0.0,
+                    "transactions": _parse_num(row[3]) or 0.0,
+                    "turnover_twd": _parse_num(row[4]) or 0.0,
+                    "open": _parse_num(row[5]),
+                    "high": _parse_num(row[6]),
+                    "low": _parse_num(row[7]),
+                    "close": close_px,
+                    "change": round(signed_chg, 4),
+                    "ret_1d": round(ret_1d, 6) if ret_1d is not None else None,
+                    "last_bid_price": last_bid_px,
+                    "last_ask_price": last_ask_px,
+                    "is_limit_up_lock": is_limit_up_lock,
+                    "is_limit_down_lock": is_limit_down_lock,
+                }
+
+    return {
+        "status": "已收盤" if stocks else "無法確認",
+        "date": date_iso,
+        "source": "TWSE MI_INDEX",
+        "stock_count": len(stocks),
+        "breadth": breadth,
+        "stocks": stocks,
+    }
+
+
+def fetch_twse_mi_index(
+    trade_date_iso: str | None,
+    allow_stock_day_all_fallback: bool = True,
+) -> dict[str, Any]:
+    """抓取指定交易日（必須 <= T-1）之 TWSE MI_INDEX 收盤行情；失敗時可視日期相符性降級至 STOCK_DAY_ALL。"""
+    if not trade_date_iso:
+        return {"status": "無法確認", "date": None, "source": "TWSE MI_INDEX", "stocks": {}, "breadth": {}}
+
+    ymd = trade_date_iso.replace("-", "")
+    url = f"https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?response=json&date={ymd}&type=ALLBUT0999"
+    try:
+        payload = _http_get_json(url, timeout=20)
+        parsed = parse_mi_index_payload(payload, trade_date_iso)
+        if parsed["stocks"]:
+            return parsed
+    except Exception as exc:
+        mi_err = str(exc)
+    else:
+        mi_err = "MI_INDEX returned no stocks"
+
+    if allow_stock_day_all_fallback:
+        try:
+            fb_url = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY_ALL?response=json"
+            fb_payload = _http_get_json(fb_url, timeout=18)
+            fb_date = str(fb_payload.get("date", "")).strip()
+            if fb_payload.get("stat") == "OK" and fb_date == ymd and fb_payload.get("data"):
+                stocks: dict[str, dict[str, Any]] = {}
+                for row in fb_payload["data"]:
+                    if len(row) < 10:
+                        continue
+                    code = str(row[0]).strip()
+                    if not re.match(r"^\d{4}$", code):
+                        continue
+                    close_px = _parse_num(row[7])
+                    if close_px is None or close_px <= 0:
+                        continue
+                    stocks[code] = {
+                        "code": code,
+                        "name": str(row[1]).strip(),
+                        "volume_shares": _parse_num(row[2]) or 0.0,
+                        "turnover_twd": _parse_num(row[3]) or 0.0,
+                        "open": _parse_num(row[4]),
+                        "high": _parse_num(row[5]),
+                        "low": _parse_num(row[6]),
+                        "close": close_px,
+                        "change": _parse_num(row[8]) or 0.0,
+                        "transactions": _parse_num(row[9]) or 0.0,
+                        "ret_1d": None,
+                        "last_bid_price": None,
+                        "last_ask_price": None,
+                        "is_limit_up_lock": False,
+                        "is_limit_down_lock": False,
+                    }
+                if stocks:
+                    return {
+                        "status": "已收盤",
+                        "date": trade_date_iso,
+                        "source": "TWSE STOCK_DAY_ALL (fallback)",
+                        "stock_count": len(stocks),
+                        "breadth": {},
+                        "stocks": stocks,
+                    }
+        except Exception:
+            pass
+
+    return {
+        "status": "無法確認",
+        "date": trade_date_iso,
+        "source": "TWSE MI_INDEX",
+        "stock_count": 0,
+        "breadth": {},
+        "stocks": {},
+        "error": mi_err,
+    }
+
+
+def parse_mi_margn_payload(payload: dict[str, Any], date_iso: str) -> dict[str, Any]:
+    """解析 TWSE MI_MARGN（嚴格使用位置索引避免重複表頭覆寫）。"""
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        return {"status": "無法確認", "date": date_iso, "source": "TWSE MI_MARGN", "by_code": {}}
+
+    by_code: dict[str, dict[str, Any]] = {}
+    for tbl in payload.get("tables") or []:
+        if not isinstance(tbl, dict):
+            continue
+        title = str(tbl.get("title", ""))
+        if "融資融券彙總" not in title:
+            continue
+        for row in tbl.get("data") or []:
+            if len(row) < 13:
+                continue
+            code = str(row[0]).strip()
+            if not re.match(r"^\d{4}$", code):
+                continue
+            margin_buy = _parse_num(row[2]) or 0.0
+            margin_sell = _parse_num(row[3]) or 0.0
+            margin_prev = _parse_num(row[5]) or 0.0
+            margin_bal = _parse_num(row[6]) or 0.0
+            short_prev = _parse_num(row[11]) or 0.0
+            short_bal = _parse_num(row[12]) or 0.0
+            by_code[code] = {
+                "code": code,
+                "name": str(row[1]).strip(),
+                "margin_buy": margin_buy,
+                "margin_sell": margin_sell,
+                "margin_balance": margin_bal,
+                "margin_change": margin_bal - margin_prev,
+                "short_balance": short_bal,
+                "short_change": short_bal - short_prev,
+            }
+
+    return {
+        "status": "已收盤" if by_code else "無法確認",
+        "date": date_iso,
+        "source": "TWSE MI_MARGN",
+        "count": len(by_code),
+        "by_code": by_code,
+    }
+
+
+def fetch_twse_mi_margn(trade_date_iso: str | None) -> dict[str, Any]:
+    if not trade_date_iso:
+        return {"status": "無法確認", "date": None, "source": "TWSE MI_MARGN", "by_code": {}}
+    ymd = trade_date_iso.replace("-", "")
+    url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&date={ymd}&selectType=ALL"
+    try:
+        payload = _http_get_json(url, timeout=18)
+        return parse_mi_margn_payload(payload, trade_date_iso)
+    except Exception as exc:
+        return {"status": "無法確認", "date": trade_date_iso, "source": "TWSE MI_MARGN", "by_code": {}, "error": str(exc)}
+
+
+def parse_bwibbu_payload(payload: dict[str, Any], date_iso: str) -> dict[str, Any]:
+    """解析 TWSE BWIBBU_d 本益比、殖利率與股價淨值比。"""
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        return {"status": "無法確認", "date": date_iso, "source": "TWSE BWIBBU_d", "by_code": {}}
+
+    fields = [str(f).replace(" ", "") for f in payload.get("fields", [])]
+    rows = payload.get("data") or []
+    if not rows and payload.get("tables"):
+        tbl = payload["tables"][0]
+        fields = [str(f).replace(" ", "") for f in tbl.get("fields", [])]
+        rows = tbl.get("data") or []
+
+    idx_code = next((i for i, f in enumerate(fields) if "證券代號" in f), 0)
+    idx_yield = next((i for i, f in enumerate(fields) if "殖利率" in f), 2)
+    idx_pe = next((i for i, f in enumerate(fields) if "本益比" in f), 4)
+    idx_pb = next((i for i, f in enumerate(fields) if "股價淨值比" in f), 5)
+
+    by_code: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if len(row) <= max(idx_code, idx_yield, idx_pe, idx_pb):
+            continue
+        code = str(row[idx_code]).strip()
+        if not re.match(r"^\d{4}$", code):
+            continue
+        by_code[code] = {
+            "code": code,
+            "dividend_yield": _parse_num(row[idx_yield]),
+            "pe_ratio": _parse_num(row[idx_pe]),
+            "pb_ratio": _parse_num(row[idx_pb]),
+        }
+
+    return {
+        "status": "已收盤" if by_code else "無法確認",
+        "date": date_iso,
+        "source": "TWSE BWIBBU_d",
+        "count": len(by_code),
+        "by_code": by_code,
+    }
+
+
+def fetch_twse_bwibbu(trade_date_iso: str | None) -> dict[str, Any]:
+    if not trade_date_iso:
+        return {"status": "無法確認", "date": None, "source": "TWSE BWIBBU_d", "by_code": {}}
+    ymd = trade_date_iso.replace("-", "")
+    url = f"https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?response=json&date={ymd}&selectType=ALL"
+    try:
+        payload = _http_get_json(url, timeout=18)
+        return parse_bwibbu_payload(payload, trade_date_iso)
+    except Exception as exc:
+        return {"status": "無法確認", "date": trade_date_iso, "source": "TWSE BWIBBU_d", "by_code": {}, "error": str(exc)}
+
+
+def parse_twtb4u_payload(payload: dict[str, Any], date_iso: str) -> dict[str, Any]:
+    """解析 TWSE TWTB4U 當日沖銷交易標的與暫停現股當沖註記（相容休市日 stat=OK 異常格式）。"""
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        return {"status": "無法確認", "date": date_iso, "source": "TWSE TWTB4U", "by_code": {}, "suspended_codes": []}
+
+    by_code: dict[str, dict[str, Any]] = {}
+    suspended_codes: list[str] = []
+    for tbl in payload.get("tables") or []:
+        if not isinstance(tbl, dict):
+            continue
+        title = str(tbl.get("title", ""))
+        fields = tbl.get("fields") or []
+        if "當日沖銷交易標的及成交量值" not in title or len(fields) != 6:
+            continue
+        for row in tbl.get("data") or []:
+            if len(row) < 6:
+                continue
+            code = str(row[0]).strip()
+            if not re.match(r"^\d{4}$", code):
+                continue
+            suspended = str(row[2]).strip().upper() == "Y"
+            if suspended:
+                suspended_codes.append(code)
+            by_code[code] = {
+                "code": code,
+                "name": str(row[1]).strip(),
+                "daytrade_suspended": suspended,
+                "daytrade_volume_shares": _parse_num(row[3]) or 0.0,
+                "daytrade_buy_twd": _parse_num(row[4]) or 0.0,
+                "daytrade_sell_twd": _parse_num(row[5]) or 0.0,
+            }
+
+    return {
+        "status": "已收盤" if by_code else "無法確認",
+        "date": date_iso,
+        "source": "TWSE TWTB4U",
+        "count": len(by_code),
+        "suspended_codes": sorted(set(suspended_codes)),
+        "by_code": by_code,
+    }
+
+
+def fetch_twse_twtb4u(trade_date_iso: str | None) -> dict[str, Any]:
+    if not trade_date_iso:
+        return {"status": "無法確認", "date": None, "source": "TWSE TWTB4U", "by_code": {}, "suspended_codes": []}
+    ymd = trade_date_iso.replace("-", "")
+    url = f"https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U?response=json&date={ymd}"
+    try:
+        payload = _http_get_json(url, timeout=18)
+        return parse_twtb4u_payload(payload, trade_date_iso)
+    except Exception as exc:
+        return {
+            "status": "無法確認",
+            "date": trade_date_iso,
+            "source": "TWSE TWTB4U",
+            "by_code": {},
+            "suspended_codes": [],
+            "error": str(exc),
+        }
+
+
+def parse_punish_payload(payload: dict[str, Any], target_date_iso: str) -> dict[str, Any]:
+    """解析 TWSE 處置有價證券公告，篩選出於 target_date_iso 生效中之處置股。"""
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        return {"status": "無法確認", "target_date": target_date_iso, "source": "TWSE punish", "active_codes": [], "records": []}
+
+    active_codes: set[str] = set()
+    records: list[dict[str, Any]] = []
+    for row in payload.get("data") or []:
+        if len(row) < 7:
+            continue
+        code = str(row[2]).strip()
+        if not re.match(r"^\d{4}$", code):
+            continue
+        period_str = str(row[6]).strip()
+        m = re.search(r"(\d{2,3}[./-]\d{1,2}[./-]\d{1,2})\s*[～~至-]\s*(\d{2,3}[./-]\d{1,2}[./-]\d{1,2})", period_str)
+        if not m:
+            continue
+        start_iso = _roc_to_iso(m.group(1))
+        end_iso = _roc_to_iso(m.group(2))
+        if not start_iso or not end_iso:
+            continue
+        is_active = start_iso <= target_date_iso <= end_iso
+        if is_active:
+            active_codes.add(code)
+            records.append(
+                {
+                    "code": code,
+                    "name": str(row[3]).strip(),
+                    "start_date": start_iso,
+                    "end_date": end_iso,
+                    "period_raw": period_str,
+                }
+            )
+
+    return {
+        "status": "已核實",
+        "target_date": target_date_iso,
+        "source": "TWSE punish",
+        "active_codes": sorted(active_codes),
+        "records": records,
+    }
+
+
+def fetch_twse_punish(target_date_iso: str, anchor_date_iso: str | None) -> dict[str, Any]:
+    """查詢處置股公告（endDate 嚴格設為 anchor_date_iso < target_date_iso）。"""
+    t_dt = datetime.strptime(target_date_iso, "%Y-%m-%d")
+    end_iso = anchor_date_iso if (anchor_date_iso and anchor_date_iso < target_date_iso) else (t_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_iso = (t_dt - timedelta(days=45)).strftime("%Y-%m-%d")
+    url = (
+        f"https://www.twse.com.tw/rwd/zh/announcement/punish?response=json"
+        f"&startDate={start_iso.replace('-', '')}&endDate={end_iso.replace('-', '')}"
+    )
+    try:
+        payload = _http_get_json(url, timeout=18)
+        return parse_punish_payload(payload, target_date_iso)
+    except Exception as exc:
+        return {
+            "status": "無法確認",
+            "target_date": target_date_iso,
+            "source": "TWSE punish",
+            "active_codes": [],
+            "records": [],
+            "error": str(exc),
+        }
+
+
+def parse_notice_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """解析 TWSE 注意交易資訊公告（支援點分隔民國日期 115.11.27）。"""
+    if not isinstance(payload, dict) or payload.get("stat") != "OK":
+        return {"status": "無法確認", "source": "TWSE notice", "recent_codes": [], "records": []}
+
+    recent_codes: set[str] = set()
+    records: list[dict[str, Any]] = []
+    for row in payload.get("data") or []:
+        if len(row) < 6:
+            continue
+        code = str(row[1]).strip()
+        if not re.match(r"^\d{4}$", code):
+            continue
+        date_iso = _roc_to_iso(str(row[5]).strip()) or str(row[5]).strip()
+        recent_codes.add(code)
+        records.append({"code": code, "name": str(row[2]).strip(), "date": date_iso})
+
+    return {
+        "status": "已核實",
+        "source": "TWSE notice",
+        "recent_codes": sorted(recent_codes),
+        "records": records,
+    }
+
+
+def fetch_twse_notice(anchor_date_iso: str | None) -> dict[str, Any]:
+    if not anchor_date_iso:
+        return {"status": "無法確認", "source": "TWSE notice", "recent_codes": [], "records": []}
+    end_dt = datetime.strptime(anchor_date_iso, "%Y-%m-%d")
+    start_iso = (end_dt - timedelta(days=7)).strftime("%Y-%m-%d")
+    url = (
+        f"https://www.twse.com.tw/rwd/zh/announcement/notice?response=json"
+        f"&startDate={start_iso.replace('-', '')}&endDate={anchor_date_iso.replace('-', '')}"
+    )
+    try:
+        payload = _http_get_json(url, timeout=18)
+        return parse_notice_payload(payload)
+    except Exception as exc:
+        return {"status": "無法確認", "source": "TWSE notice", "recent_codes": [], "records": [], "error": str(exc)}
 
 
 def fetch_news_headlines(max_per_feed: int = 8) -> list[dict[str, str]]:
@@ -347,24 +1105,47 @@ def fetch_news_headlines(max_per_feed: int = 8) -> list[dict[str, str]]:
     return items
 
 
-def collect_all_premarket_facts(target_date: str) -> dict[str, Any]:
-    """彙整所有盤前已確認市場數據與時間戳記。"""
+def collect_all_premarket_facts(target_date: str, finmind_token: str = "") -> dict[str, Any]:
+    """彙整所有盤前已確認市場數據（嚴格對齊 <= T-1 / 美股隔夜收盤）。"""
     now_tp = taipei_now()
     target_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=TAIPEI_TZ)
 
-    cross_market = [fetch_yahoo_quote(s) for s in CROSS_MARKET_SYMBOLS]
+    trading_day_check = check_taiwan_trading_day(target_date)
     fmtqik = fetch_twse_recent_fmtqik(target_dt)
-    t86 = fetch_twse_latest_t86_summary(target_dt)
-    taifex = fetch_taifex_night_futures()
+    anchor_date: str | None = (fmtqik.get("latest") or {}).get("date")
+
+    cross_market = [
+        fetch_yahoo_quote(s, target_date=target_date, finmind_token=finmind_token)
+        for s in CROSS_MARKET_SYMBOLS
+    ]
+    t86 = fetch_twse_latest_t86_summary(target_dt, anchor_date=anchor_date)
+    if not anchor_date and t86.get("date") and t86["date"] != "無法確認":
+        anchor_date = t86["date"]
+
+    taifex = fetch_taifex_night_futures(target_date=target_date)
+    mi_index = fetch_twse_mi_index(anchor_date)
+    mi_margn = fetch_twse_mi_margn(anchor_date)
+    bwibbu = fetch_twse_bwibbu(anchor_date)
+    twtb4u = fetch_twse_twtb4u(anchor_date)
+    punish = fetch_twse_punish(target_date, anchor_date)
+    notice = fetch_twse_notice(anchor_date)
     news = fetch_news_headlines()
 
     return {
         "target_date": target_date,
         "collected_at_taipei": now_tp.strftime("%Y-%m-%d %H:%M:%S Asia/Taipei"),
+        "trading_day_check": trading_day_check,
+        "anchor_trade_date": anchor_date,
         "cross_market": cross_market,
         "twse_prev_close": fmtqik,
         "twse_t86_latest": t86,
         "taifex_futures": taifex,
+        "mi_index": mi_index,
+        "mi_margn": mi_margn,
+        "bwibbu": bwibbu,
+        "twtb4u": twtb4u,
+        "punish": punish,
+        "notice": notice,
         "news_candidates": news,
         "wantgoo_broker_status": {
             "status": "待 AI 檢索核實或標註無法確認",

@@ -123,3 +123,206 @@ def verify_mobile_pdf(
         "preview_png": png_info,
         "errors": errors,
     }
+
+
+def _extract_official_closes(market_facts: dict[str, Any]) -> dict[str, float]:
+    """從 market_facts 萃取官方收盤價對照表（優先 MI_INDEX，其次備援欄位）。"""
+    prices: dict[str, float] = {}
+
+    mi_stocks = (market_facts.get("mi_index") or {}).get("stocks") or {}
+    if isinstance(mi_stocks, dict):
+        for code, info in mi_stocks.items():
+            if isinstance(info, dict) and info.get("close") is not None:
+                try:
+                    px = float(info["close"])
+                    if px > 0:
+                        prices[str(code).strip()] = px
+                except (TypeError, ValueError):
+                    pass
+
+    # 支援合成測試或簡化輸入
+    for key in ("official_closes", "stock_quotes"):
+        alt = market_facts.get(key)
+        if isinstance(alt, dict):
+            for code, val in alt.items():
+                c = str(code).strip()
+                if c in prices:
+                    continue
+                raw_px = val.get("close") if isinstance(val, dict) else val
+                try:
+                    px = float(raw_px)
+                    if px > 0:
+                        prices[c] = px
+                except (TypeError, ValueError):
+                    pass
+
+    qs = market_facts.get("quant_screening") or {}
+    if isinstance(qs, dict):
+        for bucket in ("swing", "daytrade"):
+            for item in qs.get(bucket) or []:
+                if isinstance(item, dict) and item.get("code") and item.get("close") is not None:
+                    c = str(item["code"]).strip()
+                    if c not in prices:
+                        try:
+                            px = float(item["close"])
+                            if px > 0:
+                                prices[c] = px
+                        except (TypeError, ValueError):
+                            pass
+    return prices
+
+
+def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[float]:
+    """從 Markdown 報告中擷取緊鄰特定股票代號之報價數字（僅擷取明確價格標記，避免誤抓張數/日期）。"""
+    found: list[float] = []
+    if not markdown_report:
+        return found
+
+    price_patterns = [
+        re.compile(r"(?:收盤價?|最新價|參考價|股價|現價|昨收|close)\s*[:：約為\s]*(?:NT\$|\$)?\s*(\d+(?:\.\d+)?)", re.IGNORECASE),
+        re.compile(r"(?:NT\$)\s*(\d+(?:\.\d+)?)", re.IGNORECASE),
+        re.compile(r"(\d+(?:\.\d+)?)\s*元"),
+    ]
+
+    for m in re.finditer(rf"(?<!\d){re.escape(code)}(?!\d)", markdown_report):
+        # 擷取代號後方同一行或最多 120 字元內的片段
+        rest = markdown_report[m.end() : m.end() + 140]
+        newline_idx = rest.find("\n")
+        snippet = rest[:newline_idx] if newline_idx >= 0 else rest
+        for pat in price_patterns:
+            for pm in pat.finditer(snippet):
+                try:
+                    val = float(pm.group(1))
+                    if val > 0:
+                        found.append(val)
+                except ValueError:
+                    continue
+    return found
+
+
+def _extract_embedded_watchlist_json(markdown_report: str) -> dict[str, Any] | None:
+    """從 Markdown 報告擷取內嵌觀察股 JSON 區塊（若存在）。"""
+    import json
+
+    for m in re.finditer(r"```json\s*(\{.*?\})\s*```", markdown_report or "", flags=re.DOTALL | re.IGNORECASE):
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict) and ("dedup_codes" in obj or "swing" in obj or "daytrade" in obj):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def verify_watchlist_semantics(
+    watchlist: dict[str, Any],
+    market_facts: dict[str, Any],
+    markdown_report: str,
+    max_price: float = 300.0,
+) -> dict[str, Any]:
+    """驗證觀察股與報告語意完整性：官方價差 <= 2%、股價 <= 300、非處置/暫停當沖/金融/ETF、跨產物一致。"""
+    from src.quant.screener import is_common_stock, is_financial_stock
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    price_checks: list[dict[str, Any]] = []
+
+    wl = watchlist if isinstance(watchlist, dict) else {}
+    swing = [str(c).strip() for c in (wl.get("swing") or []) if str(c).strip()]
+    daytrade = [str(c).strip() for c in (wl.get("daytrade") or []) if str(c).strip()]
+    broker = [str(c).strip() for c in (wl.get("broker") or []) if str(c).strip()]
+    dedup = [str(c).strip() for c in (wl.get("dedup_codes") or []) if str(c).strip()]
+
+    # 1. 代號格式與普通股檢核
+    for bucket_name, codes in (("swing", swing), ("daytrade", daytrade), ("broker", broker), ("dedup_codes", dedup)):
+        for c in codes:
+            if not is_common_stock(c):
+                errors.append(f"非4碼普通股代號（排除ETF/TDR）：{bucket_name} 包含 {c}")
+
+    # 2. dedup_codes 聯集與去重檢核
+    expected_union = set(swing) | set(daytrade) | set(broker)
+    if len(dedup) != len(set(dedup)):
+        errors.append("dedup_codes 含有重複代號")
+    if set(dedup) != expected_union:
+        errors.append(
+            f"跨欄位不一致：dedup_codes={sorted(set(dedup))} 與 swing|daytrade|broker={sorted(expected_union)} 不符"
+        )
+
+    # 3. Markdown 內嵌 JSON 與 watchlist 跨產物一致性
+    embedded = _extract_embedded_watchlist_json(markdown_report)
+    if embedded is not None:
+        for key, actual_list in (("swing", swing), ("daytrade", daytrade), ("dedup_codes", dedup)):
+            if key in embedded and isinstance(embedded[key], list):
+                emb_set = {str(x).strip() for x in embedded[key] if str(x).strip()}
+                if emb_set != set(actual_list):
+                    errors.append(
+                        f"跨產物不一致：Markdown 內嵌 JSON {key}={sorted(emb_set)} 與 watchlist.{key}={sorted(set(actual_list))} 不符"
+                    )
+
+    # 4. 金融股與 Swing/Daytrade 分離檢核
+    active_picks = list(dict.fromkeys(swing + daytrade))
+    for c in active_picks:
+        if is_financial_stock(c):
+            errors.append(f"金融股違規：{c} 不得納入波段或當沖觀察清單")
+
+    overlap = sorted(set(swing) & set(daytrade))
+    if overlap:
+        warnings.append(f"Swing 與 Daytrade 名單重疊：{', '.join(overlap)}")
+
+    # 5. 確認每檔 swing/daytrade 代號皆出現於 markdown_report
+    for c in active_picks:
+        if markdown_report and not re.search(rf"(?<!\d){re.escape(c)}(?!\d)", markdown_report):
+            errors.append(f"跨產物不一致：觀察股 {c} 未出現於 Markdown 報告中")
+
+    # 6. 處置股 (punish) 與暫停現股當沖 (TWTB4U) 檢核
+    punish_codes = set((market_facts.get("punish") or {}).get("active_codes") or [])
+    punish_codes.update(str(c).strip() for c in (market_facts.get("punish_codes") or []))
+    for c in active_picks:
+        if c in punish_codes:
+            errors.append(f"處置股違規：{c} 為現行處置有價證券，禁止納入觀察清單")
+
+    suspended_codes = set((market_facts.get("twtb4u") or {}).get("suspended_codes") or [])
+    suspended_codes.update(str(c).strip() for c in (market_facts.get("daytrade_suspended_codes") or []))
+    for c in daytrade:
+        if c in suspended_codes:
+            errors.append(f"當沖暫停違規：{c} 列於 TWTB4U 暫停現股當沖清單")
+
+    # 7. 官方 MI_INDEX 收盤價上限 (<= max_price) 與 >2% 價格幻覺檢核
+    official_prices = _extract_official_closes(market_facts)
+    for c in active_picks:
+        official_px = official_prices.get(c)
+        if official_px is None:
+            warnings.append(f"查無 {c} 官方 MI_INDEX 收盤價，跳過精確價差比對")
+            continue
+
+        if official_px > max_price:
+            errors.append(f"價格上限違規：{c} 官方收盤價 {official_px:.2f} > {max_price:.2f}")
+
+        mentioned = _extract_mentioned_prices_for_code(markdown_report, c)
+        max_err_pct = 0.0
+        for p in mentioned:
+            err_pct = abs(p - official_px) / official_px
+            if err_pct > max_err_pct:
+                max_err_pct = err_pct
+            if err_pct > 0.02:
+                errors.append(
+                    f"價格幻覺/偏差超過2%：{c} 報告價 {p:.2f} vs 官方收盤 {official_px:.2f} (誤差 {err_pct * 100:.2f}%)"
+                )
+
+        price_checks.append(
+            {
+                "code": c,
+                "official_close": round(official_px, 2),
+                "mentioned_prices": mentioned,
+                "max_error_pct": round(max_err_pct * 100.0, 2),
+                "within_price_cap": official_px <= max_price,
+            }
+        )
+
+    return {
+        "passed": len(errors) == 0,
+        "checked_codes": active_picks,
+        "price_checks": price_checks,
+        "errors": errors,
+        "warnings": warnings,
+    }

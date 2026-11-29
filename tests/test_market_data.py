@@ -1,0 +1,318 @@
+"""Offline unit tests for F15 market_data fixes and official TWSE collectors."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from unittest.mock import patch
+
+from src.collectors import market_data as md
+from src.config import TAIPEI_TZ
+
+
+def test_check_taiwan_trading_day_weekday_weekend_and_holiday():
+    # 2026-11-27 is Friday, 2026-11-28 is Saturday, 2026-11-29 is Sunday
+    fri = md.check_taiwan_trading_day("2026-11-27")
+    sat = md.check_taiwan_trading_day("2026-11-28")
+    sun = md.check_taiwan_trading_day("2026-11-29")
+    hol = md.check_taiwan_trading_day("2026-11-27", known_holidays={"2026-11-27"})
+
+    assert fri["is_trading_day"] is True
+    assert fri["is_weekend"] is False
+    assert sat["is_trading_day"] is False
+    assert sat["is_weekend"] is True
+    assert sun["is_trading_day"] is False
+    assert hol["is_trading_day"] is False
+    assert hol["is_holiday"] is True
+
+
+def test_fmtqik_strict_less_than_target_date_and_three_month_lookback():
+    requested_urls: list[str] = []
+
+    def fake_get_json(url: str, timeout: int = 18):
+        requested_urls.append(url)
+        if "date=20261127" in url:
+            return {
+                "stat": "OK",
+                "data": [
+                    # Target date and future date MUST be excluded!
+                    ["115/11/25", "100", "350,000,000,000", "10", "22,500.00", "+50"],
+                    ["115/11/26", "100", "360,000,000,000", "10", "22,600.00", "+100"],
+                    ["115/11/27", "100", "999,000,000,000", "10", "29,999.00", "+7399"],
+                    ["115/11/30", "100", "888,000,000,000", "10", "30,000.00", "+1"],
+                ],
+            }
+        if "date=20261001" in url:
+            return {
+                "stat": "OK",
+                "data": [
+                    [f"115/10/{d:02d}", "100", "300,000,000,000", "10", "22,000.00", "+10"]
+                    for d in range(1, 16)
+                ],
+            }
+        if "date=20260901" in url:
+            return {
+                "stat": "OK",
+                "data": [
+                    [f"115/09/{d:02d}", "100", "300,000,000,000", "10", "21,800.00", "+10"]
+                    for d in range(1, 11)
+                ],
+            }
+        return {"stat": "NO DATA"}
+
+    target_dt = datetime(2026, 11, 27, tzinfo=TAIPEI_TZ)
+    with patch.object(md, "_http_get_json", side_effect=fake_get_json):
+        res = md.fetch_twse_recent_fmtqik(target_dt)
+
+    assert len(requested_urls) == 3  # 3-month lookback
+    assert res["status"] == "已收盤"
+    assert res["latest"]["date"] == "2026-11-26"  # strictly < 2026-11-27
+    assert res["latest"]["taiex"] == 22600.0
+    assert all(d < "2026-11-27" for d in res["recent_dates"])
+    assert res["taiex_ma20"] is not None
+    assert res["avg_20d_value_twd_billion"] is not None
+
+
+def test_t86_strict_prior_date_foreign_sum_and_full_by_code():
+    requested_dates: list[str] = []
+
+    def fake_get_json(url: str, timeout: int = 18):
+        requested_dates.append(url)
+        return {
+            "stat": "OK",
+            "date": "20261126",
+            "fields": [
+                "證券代號",
+                "證券名稱",
+                "外陸資買進股數(不含外資自營商)",
+                "外陸資賣出股數(不含外資自營商)",
+                "外陸資買賣超股數(不含外資自營商)",
+                "外資自營商買進股數",
+                "外資自營商賣出股數",
+                "外資自營商買賣超股數",
+                "投信買進股數",
+                "投信賣出股數",
+                "投信買賣超股數",
+                "自營商買賣超股數",
+                "三大法人買賣超股數",
+            ],
+            "data": [
+                # Common non-financial stock: foreign_ex=5000 + foreign_dealer=2000 => 7000 shares
+                ["2330", "台積電", "0", "0", "5,000", "0", "0", "2,000", "0", "0", "1,000", "500", "8,500"],
+                # Financial stock: must be in by_code but excluded from top_buy_10
+                ["2881", "富邦金", "0", "0", "90,000", "0", "0", "0", "0", "0", "0", "0", "90,000"],
+                # ETF & TDR: excluded completely
+                ["0050", "元大台灣50", "0", "0", "50,000", "0", "0", "0", "0", "0", "0", "0", "50,000"],
+                ["9105", "泰金寶-DR", "0", "0", "50,000", "0", "0", "0", "0", "0", "0", "0", "50,000"],
+            ],
+        }
+
+    target_dt = datetime(2026, 11, 27, tzinfo=TAIPEI_TZ)
+    with patch.object(md, "_http_get_json", side_effect=fake_get_json):
+        res = md.fetch_twse_latest_t86_summary(target_dt)
+
+    # First query MUST be 20261126 (target_dt - 1d), NEVER 20261127
+    assert "date=20261126" in requested_dates[0]
+    assert not any("date=20261127" in u for u in requested_dates)
+    assert res["date"] == "2026-11-26"
+    assert res["by_code"]["2330"]["foreign_net_shares"] == 7000.0
+    assert res["by_code"]["2330"]["dealer_net_shares"] == 500.0
+    assert "0050" not in res["by_code"]
+    assert "9105" not in res["by_code"]
+    assert [r["code"] for r in res["top_buy_10"]] == ["2330"]  # 2881 excluded from top_buy_10
+
+
+def test_yahoo_uses_closes_minus_2_not_chart_previous_close():
+    payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {
+                        "regularMarketPrice": 110.0,
+                        "chartPreviousClose": 90.0,  # 5-day-ago close (must NOT be used!)
+                        "marketState": "CLOSED",
+                        "regularMarketTime": 1764200000,
+                        "currency": "USD",
+                    },
+                    "indicators": {
+                        "quote": [
+                            {"close": [92.0, 95.0, 100.0, 108.0, 110.0]}
+                        ]
+                    },
+                }
+            ]
+        }
+    }
+    sym = {"symbol": "TSM", "name": "台積電 ADR", "category": "Taiwan ADR"}
+    with patch.object(md, "_http_get_json", return_value=payload):
+        res = md.fetch_yahoo_quote(sym, target_date="2026-11-27")
+
+    assert res["prev_close"] == 108.0
+    assert res["price"] == 110.0
+    assert res["change"] == 2.0
+    assert res["change_pct"] == round(2.0 / 108.0 * 100.0, 2)
+
+
+def test_yahoo_429_falls_back_to_query2_then_finmind_strict_lt_target_date():
+    calls: list[str] = []
+
+    def fake_get_json(url: str, timeout: int = 18):
+        calls.append(url)
+        if "finance.yahoo.com" in url:
+            raise RuntimeError("HTTP Error 429: Too Many Requests")
+        if "api.finmindtrade.com" in url:
+            return {
+                "msg": "success",
+                "data": [
+                    {"date": "2026-11-25", "close": 500.0},
+                    {"date": "2026-11-26", "close": 510.0},
+                    # Future/same-day bar MUST be ignored
+                    {"date": "2026-11-27", "close": 999.0},
+                ],
+            }
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    sym = {"symbol": "^GSPC", "name": "S&P 500", "category": "US Index"}
+    with patch.object(md, "_http_get_json", side_effect=fake_get_json):
+        res = md.fetch_yahoo_quote(sym, target_date="2026-11-27")
+
+    assert any("query1.finance.yahoo.com" in u for u in calls)
+    assert any("query2.finance.yahoo.com" in u for u in calls)
+    assert any("api.finmindtrade.com" in u and "data_id=SPY" in u and "end_date=2026-11-26" in u for u in calls)
+    assert res["source"] == "FinMind USStockPrice (fallback)"
+    assert res["fallback_proxy"] == "SPY"
+    assert res["price"] == 510.0
+    assert res["prev_close"] == 500.0
+    assert res["change_pct"] == 2.0
+
+
+def test_taifex_preserves_tx_te_cdf_and_detects_stale_date():
+    # 15 TX rows followed by TE and CDF rows (old [:12] would drop TE and CDF!)
+    rows = [
+        {"Date": "20261126", "Contract": "TX", "ContractMonth(Week)": f"2026{m:02d}", "TradingSession": "Regular"}
+        for m in range(1, 13)
+    ] + [
+        {"Date": "20261126", "Contract": "TX", "ContractMonth(Week)": "202612", "TradingSession": "AfterMarket"},
+        {"Date": "20261126", "Contract": "TE", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+        {"Date": "20261126", "Contract": "CDF", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+    ]
+    with patch.object(md, "_http_get_json", return_value=rows):
+        fresh = md.fetch_taifex_night_futures(target_date="2026-11-27")
+        stale = md.fetch_taifex_night_futures(target_date="2026-12-10")
+
+    assert set(fresh["contracts_present"]) == {"TX", "TE", "CDF"}
+    assert fresh["is_stale"] is False
+    assert fresh["has_after_market"] is True
+    assert fresh["latest_date"] == "2026-11-26"
+    assert stale["is_stale"] is True
+    assert "過期" in stale["status"]
+
+
+def test_official_twse_parsers_and_graceful_degradation():
+    # MI_INDEX: title-matched, limit-up lock, breadth
+    mi_payload = {
+        "stat": "OK",
+        "tables": [
+            {
+                "title": "漲跌證券數合計",
+                "data": [
+                    ["上漲(漲停)", "500(12)", "420(10)"],
+                    ["下跌(跌停)", "400(3)", "350(2)"],
+                    ["持平", "100", "80"],
+                ],
+            },
+            {
+                "title": "115年11月26日 每日收盤行情(全部(不含權證、牛熊證))",
+                "data": [
+                    # Limit-up lock: last_bid > 0, last_ask == '--'
+                    ["2303", "聯電", "50000000", "15000", "2500000000", "48.0", "50.0", "47.5", "50.0", "+", "4.5", "50.0", "12000", "--", "0"],
+                    # Normal stock
+                    ["2317", "鴻海", "40000000", "20000", "8000000000", "200.0", "202.0", "199.0", "201.0", "+", "1.0", "200.5", "500", "201.0", "400"],
+                ],
+            },
+            # Trailing unrelated table to prove we do NOT use tables[-1]
+            {"title": "備註", "data": [["note"]]},
+        ],
+    }
+    mi = md.parse_mi_index_payload(mi_payload, "2026-11-26")
+    assert mi["status"] == "已收盤"
+    assert mi["breadth"] == {"up": 420, "limit_up": 10, "down": 350, "limit_down": 2, "flat": 80}
+    assert mi["stocks"]["2303"]["is_limit_up_lock"] is True
+    assert mi["stocks"]["2317"]["is_limit_up_lock"] is False
+    assert mi["stocks"]["2317"]["close"] == 201.0
+
+    # MI_MARGN: positional indexing
+    margn_payload = {
+        "stat": "OK",
+        "tables": [
+            {
+                "title": "融資融券彙總",
+                "data": [
+                    ["2317", "鴻海", "100", "50", "0", "1000", "1050", "5000", "10", "5", "0", "200", "205", "1000", "0", ""],
+                ],
+            }
+        ],
+    }
+    mg = md.parse_mi_margn_payload(margn_payload, "2026-11-26")
+    assert mg["by_code"]["2317"]["margin_change"] == 50.0
+    assert mg["by_code"]["2317"]["short_change"] == 5.0
+
+    # BWIBBU_d
+    bw_payload = {
+        "stat": "OK",
+        "fields": ["證券代號", "證券名稱", "殖利率(%)", "股利年度", "本益比", "股價淨值比", "財報年/季"],
+        "data": [["2317", "鴻海", "2.75", "114", "15.20", "1.85", "115/3"]],
+    }
+    bw = md.parse_bwibbu_payload(bw_payload, "2026-11-26")
+    assert bw["by_code"]["2317"]["dividend_yield"] == 2.75
+    assert bw["by_code"]["2317"]["pe_ratio"] == 15.20
+    assert bw["by_code"]["2317"]["pb_ratio"] == 1.85
+
+    # TWTB4U: normal + holiday quirk (len(fields) != 6)
+    twtb_payload = {
+        "stat": "OK",
+        "tables": [
+            {
+                "title": "當日沖銷交易標的及成交量值",
+                "fields": ["證券代號", "證券名稱", "暫停現股賣出後現款買進當沖註記", "當日沖銷交易成交股數", "當日沖銷交易買進成交金額", "當日沖銷交易賣出成交金額"],
+                "data": [
+                    ["2317", "鴻海", "", "100000", "20000000", "20100000"],
+                    ["2408", "南亞科", "Y", "50000", "10000000", "10000000"],
+                ],
+            }
+        ],
+    }
+    tb = md.parse_twtb4u_payload(twtb_payload, "2026-11-26")
+    assert tb["suspended_codes"] == ["2408"]
+    assert tb["by_code"]["2317"]["daytrade_suspended"] is False
+
+    tb_holiday = md.parse_twtb4u_payload({"stat": "OK", "tables": [{"title": "當日沖銷交易標的及成交量值", "fields": ["a", "b"], "data": [["x", "y"]]}]}, "2026-11-26")
+    assert tb_holiday["status"] == "無法確認"
+
+    # punish ROC range
+    punish_payload = {
+        "stat": "OK",
+        "data": [
+            ["1", "115/11/20", "3035", "智原", "10", "處置", "115/11/20～115/12/03", "分盤"],
+            ["2", "115/10/01", "2337", "旺宏", "10", "處置", "115/10/01～115/10/15", "分盤"],
+        ],
+    }
+    pn = md.parse_punish_payload(punish_payload, "2026-11-27")
+    assert pn["active_codes"] == ["3035"]
+
+    # notice dot-delimited ROC date
+    notice_payload = {
+        "stat": "OK",
+        "data": [["1", "2317", "鴻海", "1", "注意", "115.11.26"]],
+    }
+    nt = md.parse_notice_payload(notice_payload)
+    assert nt["recent_codes"] == ["2317"]
+    assert nt["records"][0]["date"] == "2026-11-26"
+
+    # Graceful degradation on network failure
+    with patch.object(md, "_http_get_json", side_effect=RuntimeError("network down")):
+        assert md.fetch_twse_mi_index("2026-11-26")["status"] == "無法確認"
+        assert md.fetch_twse_mi_margn("2026-11-26")["status"] == "無法確認"
+        assert md.fetch_twse_bwibbu("2026-11-26")["status"] == "無法確認"
+        assert md.fetch_twse_twtb4u("2026-11-26")["status"] == "無法確認"
+        assert md.fetch_twse_punish("2026-11-27", "2026-11-26")["status"] == "無法確認"
+        assert md.fetch_twse_notice("2026-11-26")["status"] == "無法確認"

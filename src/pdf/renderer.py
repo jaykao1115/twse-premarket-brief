@@ -7,8 +7,6 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import sync_playwright
-
 PDF_WIDTH_PX = 450
 PDF_HEIGHT_PX = 800
 
@@ -397,6 +395,8 @@ def render_mobile_pdf(
     output_pdf.parent.mkdir(parents=True, exist_ok=True)
     preview_png.parent.mkdir(parents=True, exist_ok=True)
     chrome_path = _resolve_chrome_executable()
+
+    from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
         launch_kwargs: dict[str, Any] = {"args": ["--no-sandbox", "--disable-gpu"]}

@@ -68,6 +68,50 @@ PROTECTED_SHEETS = {
 }
 
 
+# 量化選股與語意驗證硬性護欄（對齊 twse_quant 凍結規格）
+QUANT_GUARDRAILS = {
+    "max_price_twd": 300.0,
+    "swing_min_adv20_twd": 30_000_000.0,
+    "daytrade_min_adv20_twd": 100_000_000.0,
+    "price_mismatch_tolerance_pct": 0.02,
+}
+
+NON_COMMON_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "ETF",
+        "ETN",
+        "上櫃ETF",
+        "上櫃指數股票型基金(ETF)",
+        "存託憑證",
+        "受益證券",
+        "特別股",
+        "Index",
+        "大盤",
+    }
+)
+
+FINANCIAL_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "金融保險",
+        "金融保險業",
+        "金融業",
+    }
+)
+
+KNOWN_FINANCIAL_CODES: frozenset[str] = frozenset(
+    {
+        "2801", "2807", "2809", "2812", "2816", "2820", "2823", "2827",
+        "2831", "2832", "2833", "2834", "2836", "2837", "2838", "2845",
+        "2847", "2849", "2850", "2851", "2852", "2854", "2855", "2856",
+        "2867", "2880", "2881", "2882", "2883", "2884", "2885", "2886",
+        "2887", "2888", "2889", "2890", "2891", "2892", "2897",
+        "5854", "5876", "5880", "6004", "6005", "6012", "6024",
+    }
+)
+
+NON_FINANCIAL_28_58_EXCEPTIONS: frozenset[str] = frozenset({"2841", "5871"})
+
+
 @dataclass(frozen=True)
 class Settings:
     gemini_api_key: str
@@ -81,6 +125,8 @@ class Settings:
     gdrive_folder_id: str
     postmarket_archive_base_url: str
     enable_ai_discussion_append: bool
+    finmind_token: str = ""
+    strategy_spec_path: str = ""
 
 
 def _parse_model_list(primary_raw: str, fallback_raw: str) -> tuple[str, ...]:
@@ -114,6 +160,8 @@ def load_settings() -> Settings:
         gdrive_folder_id=os.getenv("GDRIVE_FOLDER_ID", "").strip(),
         postmarket_archive_base_url=os.getenv("POSTMARKET_ARCHIVE_BASE_URL", "").strip().rstrip("/"),
         enable_ai_discussion_append=os.getenv("ENABLE_AI_DISCUSSION_APPEND", "false").lower() == "true",
+        finmind_token=os.getenv("FINMIND_TOKEN", "").strip(),
+        strategy_spec_path=os.getenv("WINNING_STRATEGY_PATH", "").strip(),
     )
 
 

@@ -24,7 +24,8 @@ from src.config import REPORTS_DIR, SCRATCH_DIR, load_settings, output_filenames
 from src.notifiers.gdrive import upload_to_gdrive
 from src.notifiers.telegram import send_telegram_brief
 from src.pdf.renderer import render_mobile_pdf
-from src.pdf.verifier import verify_mobile_pdf
+from src.pdf.verifier import verify_mobile_pdf, verify_watchlist_semantics
+from src.quant.screener import load_strategy_spec, screen_from_market_facts
 
 
 def parse_args() -> argparse.Namespace:
@@ -62,7 +63,7 @@ def main() -> int:
     prev_review = load_previous_postmarket_review(settings, target_date)
     sheets = read_shared_strategy_sheets(settings)
 
-    print("[2/6] 蒐集盤前跨市場、TWSE 與新聞資料...")
+    print("[2/6] 蒐集盤前跨市場、TWSE 與新聞資料，並執行確定性量化初篩...")
     if args.sample:
         facts = {
             "target_date": target_date,
@@ -70,7 +71,9 @@ def main() -> int:
             "mode": "sample_offline",
         }
     else:
-        facts = collect_all_premarket_facts(target_date)
+        facts = collect_all_premarket_facts(target_date, finmind_token=settings.finmind_token)
+        spec = load_strategy_spec(settings.strategy_spec_path or None)
+        facts["quant_screening"] = screen_from_market_facts(facts, strategy_spec=spec)
 
     print("[3/6] 執行盤前分析與紅隊檢核...")
     if args.sample:
@@ -78,7 +81,7 @@ def main() -> int:
     else:
         analysis = generate_premarket_analysis(settings, target_date, facts, prev_review, sheets)
 
-    print("[4/6] 於暫存區渲染單頁直式 9:16 手機版 PDF 並執行嚴格驗證...")
+    print("[4/6] 於暫存區渲染單頁直式 9:16 手機版 PDF 並執行機械與語意驗證...")
     scratch_pdf = scratch_dir / names["pdf"]
     scratch_png = scratch_dir / f"preview_{target_date}.png"
     mobile_card = analysis["mobile_card"]
@@ -94,6 +97,17 @@ def main() -> int:
     print("PDF 驗證結果:", json.dumps(verify_info, ensure_ascii=False))
     if not verify_info["passed"]:
         print("❌ PDF 驗證未通過，中止交付：", verify_info["errors"], file=sys.stderr)
+        return 1
+
+    semantic_info = verify_watchlist_semantics(
+        watchlist=analysis.get("watchlist", {}),
+        market_facts=facts,
+        markdown_report=analysis.get("markdown_report", ""),
+        max_price=300.0,
+    )
+    print("觀察股語意驗證結果:", json.dumps(semantic_info, ensure_ascii=False))
+    if not semantic_info["passed"]:
+        print("❌ 觀察股語意驗證未通過，中止交付：", semantic_info["errors"], file=sys.stderr)
         return 1
 
     print("[5/6] 寫入最終唯一交付檔...")
@@ -125,6 +139,7 @@ def main() -> int:
                 "pdf": f"{target_date}/{names['pdf']}",
                 "watchlist": f"{target_date}/{names['watchlist_json']}",
                 "verified": verify_info,
+                "semantic_verified": semantic_info,
             },
             ensure_ascii=False,
             indent=2,

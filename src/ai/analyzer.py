@@ -79,12 +79,18 @@ def build_prompt_payload(
             "content_excerpt": (prev_review.get("content") or "")[:6000],
         },
         "shared_google_sheet": sheets,
+        "locked_deterministic_candidates": facts.get("quant_screening"),
         "collected_market_facts": facts,
     }
 
     output_contract = f"""
 【自動化系統輸出格式要求】
 請嚴格遵守上方完整盤前規範，並回傳**單一合法 JSON 物件**（以 ```json ... ``` 包裹），包含下列欄位：
+【硬性事實鎖定與反幻覺規範（系統將以 verify_watchlist_semantics 自動驗收，違規即中止交付）】
+1. 若 `locked_deterministic_candidates` 含有候選股，`watchlist.swing` 與 `watchlist.daytrade` 必須嚴格取自該確定性量化候選清單，並直接引用官方 `MI_INDEX` T-1 收盤價（任何報告價與官方收盤價誤差超過 2%、或官方收盤價 > 300 元、或納入處置股/金融股/ETF/暫停當沖股皆會被系統退件）。
+2. `daytrade` 候選股僅供「高流動性觀察名單／模擬追蹤（watchlist_only / paper-trade）」，必須誠實揭露實證 Locked OOS 淨年化報酬為 -81.17%（受 0.15% 當沖證交稅、手續費與滑價影響），禁止包裝為自動當沖獲利策略。
+3. `watchlist.dedup_codes` 必須精確等於 `swing + daytrade + broker` 之去重聯集，且與 `markdown_report` 文末內嵌 JSON 完全一致。
+
 {{
   "markdown_report": "完整繁體中文 Markdown 報告（對應 台股盤前簡報_{target_date}.md，文末須含盤前可評分預測欄位、標準觀察股 JSON 與「{DISCLAIMER_TEXT}」）",
   "mobile_card": {{
@@ -110,19 +116,19 @@ def build_prompt_payload(
       {{"code": "4碼代號", "name": "名稱", "note": "16字以內核心催化/關卡"}}
     ],
     "daytrade_5": [
-      {{"code": "4碼代號", "name": "名稱", "dir": "偏多|偏空|雙向觀察", "note": "16字以內開盤觀察重點"}}
+      {{"code": "4碼代號", "name": "名稱", "dir": "偏多|偏空|雙向觀察", "note": "16字以內開盤觀察重點（僅供觀察）"}}
     ],
     "primary_risk": "35字以內今日首要風險",
     "prev_review_adoption": [
       "28字以內：前次盤後檢討／策略採納重點1",
       "28字以內：前次盤後檢討／策略採納重點2"
     ],
-    "sources_note": "TWSE / TAIFEX / Yahoo Finance / 公開新聞；{DISCLAIMER_TEXT}"
+    "sources_note": "TWSE / TAIFEX / Yahoo Finance / FinMind / 公開新聞；{DISCLAIMER_TEXT}"
   }},
   "watchlist": {{
     "date": "{target_date}",
     "swing": ["最多5檔4碼普通股代號"],
-    "daytrade": ["最多5檔4碼普通股代號"],
+    "daytrade": ["最多3檔4碼普通股代號（僅供觀察名單）"],
     "broker": ["可核實之玩股網主力4碼普通股代號，無法確認則空陣列"],
     "dedup_codes": ["去重後最多20檔4碼普通股"]
   }},
