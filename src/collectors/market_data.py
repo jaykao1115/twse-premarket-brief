@@ -439,6 +439,16 @@ def fetch_twse_latest_t86_summary(
         try:
             payload = _http_get_json(url, timeout=18)
             if payload.get("stat") == "OK" and payload.get("data"):
+                raw_payload_date = str(payload.get("date") or "").strip()
+                payload_iso: str | None = None
+                if re.match(r"^\d{8}$", raw_payload_date):
+                    payload_iso = f"{raw_payload_date[:4]}-{raw_payload_date[4:6]}-{raw_payload_date[6:8]}"
+                elif re.match(r"^\d{4}-\d{2}-\d{2}$", raw_payload_date):
+                    payload_iso = raw_payload_date
+                if payload_iso and payload_iso >= target_iso:
+                    cursor -= timedelta(days=1)
+                    continue
+
                 fields = [str(f).replace(" ", "") for f in payload.get("fields", [])]
                 idx_code = next((i for i, f in enumerate(fields) if "證券代號" in f), 0)
                 idx_name = next((i for i, f in enumerate(fields) if "證券名稱" in f), 1)
@@ -510,7 +520,7 @@ def fetch_twse_latest_t86_summary(
                 top_sell = sorted(records, key=lambda x: x["inst_total_lots"])[:10]
                 return {
                     "status": "已收盤",
-                    "date": iso,
+                    "date": payload_iso or iso,
                     "raw_date": payload.get("date", ymd),
                     "source": "TWSE T86",
                     "source_url": "https://www.twse.com.tw/zh/trading/foreign/t86.html",
@@ -572,21 +582,39 @@ def fetch_taifex_night_futures(target_date: str | None = None) -> dict[str, Any]
             raise ValueError("no TX/TE/CDF contracts found")
 
         parsed_dates: list[str] = []
+        contract_dates: dict[str, list[str]] = {}
         for r in selected:
+            c = str(r.get("Contract", "")).strip()
             raw_d = str(r.get("Date", "")).strip()
+            norm_d: str | None = None
             if re.match(r"^\d{8}$", raw_d):
-                parsed_dates.append(f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}")
+                norm_d = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
             elif re.match(r"^\d{4}-\d{2}-\d{2}$", raw_d):
-                parsed_dates.append(raw_d)
+                norm_d = raw_d
+            if norm_d:
+                parsed_dates.append(norm_d)
+                contract_dates.setdefault(c, []).append(norm_d)
 
         latest_date = max(parsed_dates) if parsed_dates else None
+        oldest_date = min(parsed_dates) if parsed_dates else None
+        stale_contracts: list[str] = []
         is_stale = False
-        if target_date and latest_date:
+        if target_date and parsed_dates:
             try:
                 t_dt = datetime.strptime(target_date, "%Y-%m-%d")
-                l_dt = datetime.strptime(latest_date, "%Y-%m-%d")
-                days_diff = (t_dt - l_dt).days
-                is_stale = days_diff > 4 or days_diff < 0
+                for c in contracts_present:
+                    c_dates = contract_dates.get(c) or []
+                    if not c_dates:
+                        stale_contracts.append(c)
+                        continue
+                    c_oldest = min(c_dates)
+                    c_dt = datetime.strptime(c_oldest, "%Y-%m-%d")
+                    c_diff = (t_dt - c_dt).days
+                    if c_diff > 4 or c_diff < 0:
+                        stale_contracts.append(c)
+                o_dt = datetime.strptime(oldest_date, "%Y-%m-%d")
+                o_diff = (t_dt - o_dt).days
+                is_stale = bool(stale_contracts) or (o_diff > 4 or o_diff < 0)
             except ValueError:
                 is_stale = False
 
@@ -600,7 +628,9 @@ def fetch_taifex_night_futures(target_date: str | None = None) -> dict[str, Any]
             "source": "TAIFEX OpenAPI DailyMarketReportFut",
             "source_url": "https://www.taifex.com.tw/cht/3/futDailyMarketReport",
             "latest_date": latest_date,
+            "oldest_date": oldest_date,
             "is_stale": is_stale,
+            "stale_contracts": stale_contracts,
             "has_after_market": has_after_market,
             "contracts_present": contracts_present,
             "contracts": selected,
@@ -612,7 +642,9 @@ def fetch_taifex_night_futures(target_date: str | None = None) -> dict[str, Any]
             "source": "TAIFEX",
             "source_url": "https://www.taifex.com.tw/cht/3/futDailyMarketReport",
             "latest_date": None,
+            "oldest_date": None,
             "is_stale": True,
+            "stale_contracts": [],
             "has_after_market": False,
             "contracts_present": [],
             "contracts": [],

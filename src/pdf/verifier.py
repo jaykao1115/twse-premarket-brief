@@ -173,30 +173,84 @@ def _extract_official_closes(market_facts: dict[str, Any]) -> dict[str, float]:
 
 
 def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[float]:
-    """從 Markdown 報告中擷取緊鄰特定股票代號之報價數字（僅擷取明確價格標記，避免誤抓張數/日期）。"""
+    """從 Markdown 報告中擷取緊鄰特定股票代號之參考收盤報價。
+
+    規則：
+    1. 優先擷取具明確參考價標籤（收盤價/最新價/參考價/股價/現價/昨收/close）之數值；
+       若該行已有明確參考價標籤，則不再將同行停損/停利/目標價誤判為收盤價。
+    2. 若該行無明確參考價標籤，則備援檢查：
+       (a) Markdown 表格同列之純小數價格儲存格（例如 `| 2317 | 鴻海 | 120.0 |`）；
+       (b) 裸 `NT$` 或 `元` 標記數值，但排除緊接於非收盤交易價位關鍵字
+           （停損/止損/停利/目標/壓力/支撐/突破/跌破/區間/上限/門檻/成本/買進/賣出/站穩/回測/至/到/~/-）之後的數值。
+    """
     found: list[float] = []
     if not markdown_report:
         return found
 
-    price_patterns = [
-        re.compile(r"(?:收盤價?|最新價|參考價|股價|現價|昨收|close)\s*[:：約為\s]*(?:NT\$|\$)?\s*(\d+(?:\.\d+)?)", re.IGNORECASE),
+    explicit_pat = re.compile(
+        r"(?:收盤價?|最新價|參考價|股價|現價|昨收|close)\s*[:：約為\s]*(?:NT\$|\$)?\s*(\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+    fallback_patterns = [
         re.compile(r"(?:NT\$)\s*(\d+(?:\.\d+)?)", re.IGNORECASE),
         re.compile(r"(\d+(?:\.\d+)?)\s*元"),
     ]
+    non_close_prefix_pat = re.compile(
+        r"(?:停損|止損|停利|目標|壓力|支撐|突破|跌破|區間|上限|門檻|成本|買進|賣出|站穩|回測|至|到|~|-)"
+        r"\s*(?:價|點|位|在|於|約|為|[:：])*\s*(?:NT\$|\$)?\s*$"
+    )
+    table_decimal_cell_pat = re.compile(r"^(?:NT\$|\$)?\s*(\d+\.\d+)\s*元?$", re.IGNORECASE)
 
     for m in re.finditer(rf"(?<!\d){re.escape(code)}(?!\d)", markdown_report):
-        # 擷取代號後方同一行或最多 120 字元內的片段
-        rest = markdown_report[m.end() : m.end() + 140]
+        # 擷取代號後方同一行最多 200 字元內的片段
+        rest = markdown_report[m.end() : m.end() + 200]
         newline_idx = rest.find("\n")
         snippet = rest[:newline_idx] if newline_idx >= 0 else rest
-        for pat in price_patterns:
+
+        # 1. 優先比對明確參考價標籤
+        explicit_vals: list[float] = []
+        for pm in explicit_pat.finditer(snippet):
+            try:
+                val = float(pm.group(1))
+                if val > 0:
+                    explicit_vals.append(val)
+            except ValueError:
+                continue
+        if explicit_vals:
+            found.extend(explicit_vals)
+            continue
+
+        # 2. 無明確參考價標籤時，執行備援擷取（Markdown 表格價格欄 + 排除非收盤關鍵字之 NT$/元）
+        line_vals: list[float] = []
+
+        if "|" in snippet:
+            for cell in snippet.split("|"):
+                cell_str = cell.strip()
+                if not cell_str:
+                    continue
+                cm = table_decimal_cell_pat.match(cell_str)
+                if cm:
+                    try:
+                        val = float(cm.group(1))
+                        if val > 0:
+                            line_vals.append(val)
+                            break  # 僅取表格列中第一個純小數報價欄，避免誤抓後續停損/目標/倍數欄位
+                    except ValueError:
+                        continue
+
+        for pat in fallback_patterns:
             for pm in pat.finditer(snippet):
+                prefix = snippet[max(0, pm.start() - 16) : pm.start()]
+                if non_close_prefix_pat.search(prefix):
+                    continue
                 try:
                     val = float(pm.group(1))
-                    if val > 0:
-                        found.append(val)
+                    if val > 0 and val not in line_vals:
+                        line_vals.append(val)
                 except ValueError:
                     continue
+
+        found.extend(line_vals)
     return found
 
 
@@ -233,10 +287,19 @@ def verify_watchlist_semantics(
     broker = [str(c).strip() for c in (wl.get("broker") or []) if str(c).strip()]
     dedup = [str(c).strip() for c in (wl.get("dedup_codes") or []) if str(c).strip()]
 
+    mi_stocks = (market_facts.get("mi_index") or {}).get("stocks") or {}
+
+    def _industry_for(code: str) -> str:
+        if isinstance(mi_stocks, dict):
+            info = mi_stocks.get(code)
+            if isinstance(info, dict):
+                return str(info.get("industry_category") or "").strip()
+        return ""
+
     # 1. 代號格式與普通股檢核
     for bucket_name, codes in (("swing", swing), ("daytrade", daytrade), ("broker", broker), ("dedup_codes", dedup)):
         for c in codes:
-            if not is_common_stock(c):
+            if not is_common_stock(c, _industry_for(c)):
                 errors.append(f"非4碼普通股代號（排除ETF/TDR）：{bucket_name} 包含 {c}")
 
     # 2. dedup_codes 聯集與去重檢核
@@ -262,12 +325,12 @@ def verify_watchlist_semantics(
     # 4. 金融股與 Swing/Daytrade 分離檢核
     active_picks = list(dict.fromkeys(swing + daytrade))
     for c in active_picks:
-        if is_financial_stock(c):
+        if is_financial_stock(c, _industry_for(c)):
             errors.append(f"金融股違規：{c} 不得納入波段或當沖觀察清單")
 
     overlap = sorted(set(swing) & set(daytrade))
     if overlap:
-        warnings.append(f"Swing 與 Daytrade 名單重疊：{', '.join(overlap)}")
+        errors.append(f"Swing 與 Daytrade 名單重疊：{', '.join(overlap)}")
 
     # 5. 確認每檔 swing/daytrade 代號皆出現於 markdown_report
     for c in active_picks:

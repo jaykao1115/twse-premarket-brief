@@ -62,6 +62,55 @@ def _extract_json_block(text: str) -> dict[str, Any]:
     raise ValueError("無法從模型回應解析出合法 JSON 物件")
 
 
+def _compact_market_facts_for_prompt(facts: dict[str, Any]) -> dict[str, Any]:
+    """精簡傳入 Gemini Prompt 的市場事實：移除全市場 stocks/by_code 龐大字典，保留摘要欄位與候選觀察股明細。"""
+    if not isinstance(facts, dict):
+        return {}
+
+    focus_codes: set[str] = {"2330"}
+    qs = facts.get("quant_screening")
+    if isinstance(qs, dict):
+        for bucket in ("swing", "daytrade"):
+            for item in qs.get(bucket) or []:
+                if isinstance(item, dict) and item.get("code"):
+                    focus_codes.add(str(item["code"]).strip())
+
+    t86 = facts.get("twse_t86_latest")
+    if isinstance(t86, dict):
+        for bucket in ("top_buy_10", "top_sell_10"):
+            for item in t86.get(bucket) or []:
+                if isinstance(item, dict) and item.get("code"):
+                    focus_codes.add(str(item["code"]).strip())
+
+    compact: dict[str, Any] = {}
+    bulky_keys = {
+        "mi_index": ("stocks", "watchlist_stocks"),
+        "twse_t86_latest": ("by_code", "watchlist_by_code"),
+        "mi_margn": ("by_code", "watchlist_by_code"),
+        "bwibbu": ("by_code", "watchlist_by_code"),
+        "twtb4u": ("by_code", "watchlist_by_code"),
+    }
+
+    for k, v in facts.items():
+        if k == "quant_screening":
+            # 已於頂層 locked_deterministic_candidates 獨立提供，避免重複序列化
+            continue
+        if k in bulky_keys and isinstance(v, dict):
+            raw_map_key, compact_map_key = bulky_keys[k]
+            section = {sk: sv for sk, sv in v.items() if sk != raw_map_key}
+            raw_map = v.get(raw_map_key)
+            if isinstance(raw_map, dict):
+                section[f"{raw_map_key}_total_count"] = len(raw_map)
+                focused = {c: raw_map[c] for c in sorted(focus_codes) if c in raw_map}
+                if focused:
+                    section[compact_map_key] = focused
+            compact[k] = section
+        else:
+            compact[k] = v
+
+    return compact
+
+
 def build_prompt_payload(
     target_date: str,
     facts: dict[str, Any],
@@ -80,7 +129,7 @@ def build_prompt_payload(
         },
         "shared_google_sheet": sheets,
         "locked_deterministic_candidates": facts.get("quant_screening"),
-        "collected_market_facts": facts,
+        "collected_market_facts": _compact_market_facts_for_prompt(facts),
     }
 
     output_contract = f"""

@@ -109,3 +109,41 @@ def test_verify_watchlist_semantics_passes_on_empty_sample():
     res = verify_watchlist_semantics(watchlist, {}, md_report, max_price=300.0)
     assert res["passed"] is True
     assert res["errors"] == []
+
+
+def _wl(swing, daytrade=()):
+    allc = list(dict.fromkeys(list(swing) + list(daytrade)))
+    return {"date": "2026-11-27", "swing": list(swing), "daytrade": list(daytrade), "broker": [], "dedup_codes": allc}
+
+
+def test_verifier_does_not_flag_stop_loss_and_target_prices_as_close_mismatch():
+    md_report = "- 2317 鴻海：昨收 200.0 元，站穩 202 元偏多觀察，停損 194 元（-3%），目標 212 元（+6%）\n"
+    res = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_report, max_price=300.0)
+    assert res["passed"] is True, res["errors"]
+
+
+def test_verifier_still_rejects_wrong_close_even_with_sl_tp_on_same_line():
+    md_report = "- 2317 鴻海：昨收 150.0 元，停損 194 元，目標 212 元\n"
+    res = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_report, max_price=300.0)
+    assert res["passed"] is False
+    assert any("價格幻覺" in e for e in res["errors"])
+
+
+def test_verifier_rejects_swing_daytrade_overlap_as_error():
+    md_report = "- 2317 鴻海 收盤價：200.0 元\n"
+    res = verify_watchlist_semantics(_wl(["2317"], ["2317"]), _base_facts(), md_report, max_price=300.0)
+    assert res["passed"] is False
+    assert any("重疊" in e for e in res["errors"])
+
+
+def test_verifier_rejects_unlabelled_markdown_table_price_hallucination():
+    md_report = "| 代號 | 名稱 | 價格 |\n|---|---|---|\n| 2317 | 鴻海 | 120.0 |\n"
+    res = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_report, max_price=300.0)
+    assert res["passed"] is False
+    assert any("價格幻覺" in e for e in res["errors"])
+
+
+def test_verifier_accepts_unlabelled_markdown_table_price_matching_official_close():
+    md_report = "| 代號 | 名稱 | 價格 |\n|---|---|---|\n| 2317 | 鴻海 | 200.0 |\n"
+    res = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_report, max_price=300.0)
+    assert res["passed"] is True, res["errors"]

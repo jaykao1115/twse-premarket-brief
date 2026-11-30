@@ -207,6 +207,37 @@ def test_taifex_preserves_tx_te_cdf_and_detects_stale_date():
     assert "過期" in stale["status"]
 
 
+def test_taifex_mixed_stale_contracts_are_flagged_stale():
+    rows = [
+        {"Date": "20261126", "Contract": "TX", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+        {"Date": "20261110", "Contract": "TE", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+        {"Date": "20261110", "Contract": "CDF", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+    ]
+    with patch.object(md, "_http_get_json", return_value=rows):
+        res = md.fetch_taifex_night_futures(target_date="2026-11-27")
+    assert res["latest_date"] == "2026-11-26"
+    assert res["oldest_date"] == "2026-11-10"
+    assert res["is_stale"] is True
+    assert set(res["stale_contracts"]) == {"TE", "CDF"}
+
+
+def test_t86_rejects_payload_dated_on_or_after_target_date():
+    def fake_get_json(url: str, timeout: int = 18):
+        # Misbehaving endpoint: always answers with a payload dated target date (look-ahead)
+        return {
+            "stat": "OK",
+            "date": "20261127",
+            "fields": ["證券代號", "證券名稱", "外陸資買賣超股數(不含外資自營商)", "三大法人買賣超股數"],
+            "data": [["2330", "台積電", "5,000", "5,000"]],
+        }
+
+    target_dt = datetime(2026, 11, 27, tzinfo=TAIPEI_TZ)
+    with patch.object(md, "_http_get_json", side_effect=fake_get_json):
+        res = md.fetch_twse_latest_t86_summary(target_dt)
+    assert res["status"] == "無法確認"
+    assert res["by_code"] == {}
+
+
 def test_official_twse_parsers_and_graceful_degradation():
     # MI_INDEX: title-matched, limit-up lock, breadth
     mi_payload = {
