@@ -299,6 +299,15 @@ def verify_watchlist_semantics(
     def _extract_bucket(raw_items: Any) -> tuple[list[str], dict[str, list[float]]]:
         codes: list[str] = []
         item_closes: dict[str, list[float]] = {}
+        if isinstance(raw_items, dict):
+            raw_items = (
+                raw_items.get("candidates")
+                or raw_items.get("items")
+                or raw_items.get("stocks")
+                or raw_items.get("picks")
+                or raw_items.get("codes")
+                or []
+            )
         for item in raw_items or []:
             if isinstance(item, dict):
                 c = str(item.get("code") or item.get("stock_id") or "").strip()
@@ -390,7 +399,7 @@ def verify_watchlist_semantics(
         if has_dedup_key:
             compare_keys.append(("dedup_codes", dedup))
         for key, actual_list in compare_keys:
-            if key in embedded and isinstance(embedded[key], list):
+            if key in embedded and isinstance(embedded[key], (list, dict)):
                 emb_codes, _ = _extract_bucket(embedded[key])
                 emb_set = set(emb_codes)
                 if emb_set != set(actual_list):

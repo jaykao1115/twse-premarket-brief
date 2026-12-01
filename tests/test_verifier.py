@@ -175,3 +175,49 @@ def test_verifier_accepts_dict_watchlist_entries_without_dedup_codes_and_flat_st
     assert res_bad["passed"] is False
     assert any("價格幻覺" in e for e in res_bad["errors"])
 
+
+def test_verifier_unwraps_nested_postmarket_candidates_dicts():
+    postmarket_candidates = {
+        "signal_date": "2026-11-26",
+        "swing": {
+            "strategy_id": "sw_sector_flow_20d_k5",
+            "holding_days": 20,
+            "deploy_recommendation": "active",
+            "eligible_universe_count": 50,
+            "candidates": [{"code": "2317", "name": "鴻海", "close": 200.0}],
+        },
+        "daytrade": {
+            "strategy_id": "dt_selective_regime_k3",
+            "deploy_recommendation": "watchlist_only_no_auto_trade",
+            "candidates": [{"code": "2303", "name": "聯電", "close": 50.0}],
+        },
+    }
+    md_report = """
+# 盤前簡報
+- 2317 鴻海 收盤價：200.0 元
+- 2303 聯電 收盤價：50.0 元
+```json
+{
+  "swing": {"strategy_id": "sw_sector_flow_20d_k5", "candidates": [{"code": "2317"}]},
+  "daytrade": {"strategy_id": "dt_selective_regime_k3", "candidates": [{"code": "2303"}]}
+}
+```
+"""
+    res = verify_watchlist_semantics(postmarket_candidates, _base_facts(), md_report, max_price=300.0)
+    assert res["passed"] is True, res["errors"]
+    assert res["errors"] == []
+
+    # Embedded nested dict mismatch must still be caught
+    md_mismatch = """
+- 2317 鴻海 收盤價：200.0 元
+- 2303 聯電 收盤價：50.0 元
+```json
+{
+  "swing": {"candidates": [{"code": "2303"}]},
+  "daytrade": {"candidates": [{"code": "2303"}]}
+}
+```
+"""
+    res_mismatch = verify_watchlist_semantics(postmarket_candidates, _base_facts(), md_mismatch, max_price=300.0)
+    assert res_mismatch["passed"] is False
+    assert any("跨產物不一致" in e for e in res_mismatch["errors"])
