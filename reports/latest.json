@@ -1,11 +1,11 @@
 {
-  "date": "2026-11-30",
-  "markdown": "2026-11-30/台股盤前簡報_2026-11-30.md",
-  "pdf": "2026-11-30/台股盤前簡報_2026-11-30_手機版.pdf",
-  "watchlist": "2026-11-30/watchlist_2026-11-30.json",
+  "date": "2026-12-01",
+  "markdown": "2026-12-01/台股盤前簡報_2026-12-01.md",
+  "pdf": "2026-12-01/台股盤前簡報_2026-12-01_手機版.pdf",
+  "watchlist": "2026-12-01/watchlist_2026-12-01.json",
   "verified": {
     "passed": true,
-    "file_size_bytes": 492647,
+    "file_size_bytes": 470149,
     "page_count": 1,
     "dimensions_pt": "337.92x600.0",
     "dom_overflow_px": 0,
