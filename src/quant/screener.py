@@ -260,22 +260,23 @@ def compute_regime_state(market_facts: dict[str, Any]) -> dict[str, Any]:
     """依 twse_quant 5-pillar 規則計算盤前市場狀態（risk_on / neutral / risk_off）。"""
     fmtqik = market_facts.get("twse_prev_close") or {}
     latest_mkt = fmtqik.get("latest") or {}
+    taiex_flat = market_facts.get("taiex") if isinstance(market_facts.get("taiex"), dict) else {}
     mi_index = market_facts.get("mi_index") or {}
     breadth = mi_index.get("breadth") or {}
     t86 = market_facts.get("twse_t86_latest") or {}
     cross = market_facts.get("cross_market") or []
 
     # P1: TAIEX > MA20
-    taiex_close = latest_mkt.get("taiex")
-    taiex_ma20 = fmtqik.get("taiex_ma20")
+    taiex_close = latest_mkt.get("taiex") if _is_finite(latest_mkt.get("taiex")) else taiex_flat.get("close")
+    taiex_ma20 = fmtqik.get("taiex_ma20") if _is_finite(fmtqik.get("taiex_ma20")) else taiex_flat.get("ma20")
     if _is_finite(taiex_close) and _is_finite(taiex_ma20):
         p1 = 1.0 if float(taiex_close) > float(taiex_ma20) else 0.0
     else:
         p1 = 0.5
 
     # P2: breadth_up_ratio >= 0.45
-    b_up = breadth.get("up")
-    b_down = breadth.get("down")
+    b_up = breadth.get("up") if _is_finite(breadth.get("up")) else taiex_flat.get("breadth_up")
+    b_down = breadth.get("down") if _is_finite(breadth.get("down")) else taiex_flat.get("breadth_down")
     if _is_finite(b_up) and _is_finite(b_down) and (float(b_up) + float(b_down)) > 0:
         b_ratio = float(b_up) / (float(b_up) + float(b_down))
         p2 = 1.0 if b_ratio >= 0.45 else 0.0
@@ -293,10 +294,12 @@ def compute_regime_state(market_facts: dict[str, Any]) -> dict[str, Any]:
         to_ratio = None
         p3 = 0.5
 
-    # P4: foreign_net > 0 (支援 market_facts["foreign_net_5d"] 或 T86 單日總外資淨買超備援)
+    # P4: foreign_net > 0 (支援 market_facts["foreign_net_5d"]、taiex.bfi82u_foreign_net_twd 或 T86 單日總外資淨買超備援)
     foreign_5d = market_facts.get("foreign_net_5d")
     if _is_finite(foreign_5d):
         p4 = 1.0 if float(foreign_5d) > 0 else 0.0
+    elif _is_finite(taiex_flat.get("bfi82u_foreign_net_twd")):
+        p4 = 1.0 if float(taiex_flat["bfi82u_foreign_net_twd"]) > 0 else 0.0
     else:
         by_code = t86.get("by_code") or {}
         if by_code:
@@ -313,6 +316,10 @@ def compute_regime_state(market_facts: dict[str, Any]) -> dict[str, Any]:
         sym = str(item.get("symbol", "")).strip()
         if sym in {"SOXX", "TSM", "^GSPC", "SPY"} and _is_finite(item.get("change_pct")):
             us_rets.append(float(item["change_pct"]) / 100.0)
+    if not us_rets and isinstance(market_facts.get("us_overnight"), dict):
+        for sym, val in market_facts["us_overnight"].items():
+            if str(sym).strip() in {"SOXX", "TSM", "^GSPC", "SPY"} and _is_finite(val):
+                us_rets.append(float(val))
     if us_rets:
         us_comp = sum(us_rets) / len(us_rets)
         p5 = 1.0 if us_comp > -0.015 else 0.0
@@ -442,10 +449,14 @@ def _passes_guardrails(
     if exclude_codes and code in exclude_codes:
         return False, "excluded_overlap"
 
-    if guard.get("common_stock_only", True) and not is_common_stock(code, ind):
+    if guard.get("common_stock_only", True) and (
+        rec.get("is_common_stock") is False or not is_common_stock(code, ind)
+    ):
         return False, "non_common_stock"
 
-    if guard.get("exclude_financials", True) and is_financial_stock(code, ind):
+    if guard.get("exclude_financials", True) and (
+        rec.get("is_financial") is True or is_financial_stock(code, ind)
+    ):
         return False, "financial_stock"
 
     if guard.get("exclude_punish", True) and bool(rec.get("is_punish", False)):
@@ -643,7 +654,13 @@ def screen_from_market_facts(
 ) -> dict[str, Any]:
     """從 collect_all_premarket_facts() 的市場事實（或額外歷史紀錄）建構 T-1 個股表並執行篩選。"""
     regime = compute_regime_state(market_facts)
-    as_of_date = str(market_facts.get("anchor_trade_date") or market_facts.get("target_date") or "")
+    as_of_date = str(
+        market_facts.get("anchor_trade_date")
+        or market_facts.get("as_of_date")
+        or market_facts.get("target_date")
+        or market_facts.get("date")
+        or ""
+    )
 
     if history_records is not None:
         return screen_from_records(
@@ -654,23 +671,57 @@ def screen_from_market_facts(
             as_of_date=as_of_date,
         )
 
-    mi_stocks = (market_facts.get("mi_index") or {}).get("stocks") or {}
+    raw_stocks = (
+        (market_facts.get("mi_index") or {}).get("stocks")
+        or market_facts.get("stocks")
+        or market_facts.get("mi_index_stocks")
+        or market_facts.get("official_ohlc")
+        or {}
+    )
+    if isinstance(raw_stocks, list):
+        mi_stocks: dict[str, dict[str, Any]] = {
+            str(item["code"]).strip(): item
+            for item in raw_stocks
+            if isinstance(item, dict) and item.get("code")
+        }
+    elif isinstance(raw_stocks, dict):
+        mi_stocks = raw_stocks
+    else:
+        mi_stocks = {}
+
     t86_map = (market_facts.get("twse_t86_latest") or {}).get("by_code") or {}
     bwibbu_map = (market_facts.get("bwibbu") or {}).get("by_code") or {}
     twtb4u_map = (market_facts.get("twtb4u") or {}).get("by_code") or {}
-    punish_codes = set((market_facts.get("punish") or {}).get("active_codes") or [])
-    notice_codes = set((market_facts.get("notice") or {}).get("recent_codes") or [])
+
+    punish_codes: set[str] = set()
+    raw_punish = market_facts.get("punish")
+    if isinstance(raw_punish, dict):
+        punish_codes.update(str(c).strip() for c in (raw_punish.get("active_codes") or []) if str(c).strip())
+    elif isinstance(raw_punish, (list, set, tuple)):
+        punish_codes.update(str(c).strip() for c in raw_punish if str(c).strip())
+    punish_codes.update(str(c).strip() for c in (market_facts.get("punish_codes") or []) if str(c).strip())
+
+    notice_codes: set[str] = set()
+    raw_notice = market_facts.get("notice")
+    if isinstance(raw_notice, dict):
+        notice_codes.update(str(c).strip() for c in (raw_notice.get("recent_codes") or []) if str(c).strip())
+    elif isinstance(raw_notice, (list, set, tuple)):
+        notice_codes.update(str(c).strip() for c in raw_notice if str(c).strip())
+    notice_codes.update(str(c).strip() for c in (market_facts.get("notice_codes") or []) if str(c).strip())
 
     records: list[dict[str, Any]] = []
     for code, px in mi_stocks.items():
         if not isinstance(px, dict):
             continue
-        t86_row = t86_map.get(code) or {}
-        val_row = bwibbu_map.get(code) or {}
-        dt_row = twtb4u_map.get(code) or {}
-        records.append(
+        c = str(code).strip()
+        t86_row = t86_map.get(c) or {}
+        val_row = bwibbu_map.get(c) or {}
+        dt_row = twtb4u_map.get(c) or {}
+
+        rec = dict(px)
+        rec.update(
             {
-                "code": code,
+                "code": c,
                 "name": px.get("name") or t86_row.get("name") or "",
                 "close": px.get("close"),
                 "turnover_twd": px.get("turnover_twd"),
@@ -680,19 +731,45 @@ def screen_from_market_facts(
                 "ret_20d": px.get("ret_20d"),
                 "is_limit_up_lock": bool(px.get("is_limit_up_lock", False)),
                 "is_limit_down_lock": bool(px.get("is_limit_down_lock", False)),
-                "foreign_net_shares": t86_row.get("foreign_net_shares"),
-                "trust_net_shares": t86_row.get("trust_net_shares"),
-                "dealer_net_shares": t86_row.get("dealer_net_shares"),
-                "inst_total_net_shares": t86_row.get("inst_total_net_shares"),
-                "pe_ratio": val_row.get("pe_ratio"),
-                "pb_ratio": val_row.get("pb_ratio"),
-                "dividend_yield": val_row.get("dividend_yield"),
-                "daytrade_suspended": bool(dt_row.get("daytrade_suspended", False)),
-                "is_punish": code in punish_codes,
-                "is_notice": code in notice_codes,
+                "foreign_net_shares": (
+                    t86_row["foreign_net_shares"]
+                    if t86_row.get("foreign_net_shares") is not None
+                    else px.get("foreign_net_shares")
+                ),
+                "trust_net_shares": (
+                    t86_row["trust_net_shares"]
+                    if t86_row.get("trust_net_shares") is not None
+                    else px.get("trust_net_shares")
+                ),
+                "dealer_net_shares": (
+                    t86_row["dealer_net_shares"]
+                    if t86_row.get("dealer_net_shares") is not None
+                    else px.get("dealer_net_shares")
+                ),
+                "inst_total_net_shares": (
+                    t86_row["inst_total_net_shares"]
+                    if t86_row.get("inst_total_net_shares") is not None
+                    else px.get("inst_total_net_shares")
+                ),
+                "pe_ratio": (
+                    val_row["pe_ratio"] if val_row.get("pe_ratio") is not None else px.get("pe_ratio")
+                ),
+                "pb_ratio": (
+                    val_row["pb_ratio"] if val_row.get("pb_ratio") is not None else px.get("pb_ratio")
+                ),
+                "dividend_yield": (
+                    val_row["dividend_yield"]
+                    if val_row.get("dividend_yield") is not None
+                    else px.get("dividend_yield")
+                ),
+                "daytrade_suspended": bool(dt_row.get("daytrade_suspended", False))
+                or bool(px.get("daytrade_suspended", False)),
+                "is_punish": (c in punish_codes) or bool(px.get("is_punish", False)),
+                "is_notice": (c in notice_codes) or bool(px.get("is_notice", False)),
                 "industry_category": px.get("industry_category", ""),
             }
         )
+        records.append(rec)
 
     return screen_from_records(
         stock_records=records,
@@ -700,4 +777,19 @@ def screen_from_market_facts(
         strategy_spec=strategy_spec,
         include_regime_gated_swing=include_regime_gated_swing,
         as_of_date=as_of_date,
+    )
+
+
+def screen_candidates(
+    market_facts: dict[str, Any],
+    strategy_spec: dict[str, Any] | None = None,
+    history_records: list[dict[str, Any]] | None = None,
+    include_regime_gated_swing: bool = False,
+) -> dict[str, Any]:
+    """公開確定性選股入口（包裝 screen_from_market_facts，支援標準與扁平 market_facts 結構）。"""
+    return screen_from_market_facts(
+        market_facts=market_facts,
+        history_records=history_records,
+        strategy_spec=strategy_spec,
+        include_regime_gated_swing=include_regime_gated_swing,
     )

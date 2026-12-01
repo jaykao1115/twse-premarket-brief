@@ -147,3 +147,31 @@ def test_verifier_accepts_unlabelled_markdown_table_price_matching_official_clos
     md_report = "| 代號 | 名稱 | 價格 |\n|---|---|---|\n| 2317 | 鴻海 | 200.0 |\n"
     res = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_report, max_price=300.0)
     assert res["passed"] is True, res["errors"]
+
+
+def test_verifier_accepts_dict_watchlist_entries_without_dedup_codes_and_flat_stocks():
+    facts = {
+        "stocks": {
+            "2317": {"code": "2317", "name": "鴻海", "close": 200.0, "industry_category": "其他電子業"},
+            "2303": {"code": "2303", "name": "聯電", "close": 52.5, "industry_category": "半導體業"},
+        },
+        "punish": [],
+        "punish_codes": [],
+    }
+    wl = {
+        "swing": [{"code": "2317", "name": "鴻海", "close": 200.0}],
+        "daytrade": [{"code": "2303", "name": "聯電", "close": 52.5}],
+    }
+    md_report = "- 2317 鴻海 收盤價 200.0 元\n- 2303 聯電 收盤價 52.5 元\n"
+    res = verify_watchlist_semantics(wl, facts, md_report, max_price=300.0)
+    assert res["passed"] is True, res["errors"]
+
+    # Dict item close mismatch (>2%) must be rejected even if markdown omits price
+    bad_wl = {
+        "swing": [{"code": "2317", "name": "鴻海", "close": 120.0}],
+        "daytrade": [],
+    }
+    res_bad = verify_watchlist_semantics(bad_wl, facts, "2317 鴻海", max_price=300.0)
+    assert res_bad["passed"] is False
+    assert any("價格幻覺" in e for e in res_bad["errors"])
+

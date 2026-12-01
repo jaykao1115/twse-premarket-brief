@@ -201,3 +201,32 @@ def test_compute_regime_state_and_screen_from_market_facts():
     assert "2315" not in screened["swing_codes"]
     assert "2315" not in screened["daytrade_codes"]
     assert len(screened["swing"]) == 5
+
+
+def test_screen_candidates_flat_stocks_dict_and_guardrails():
+    from src.quant.screener import screen_candidates
+
+    facts = {
+        "as_of_date": "2026-11-26",
+        "taiex": {"close": 23150.0, "ma20": 22700.0, "breadth_up": 620, "breadth_down": 310, "bfi82u_foreign_net_twd": 15e9},
+        "us_overnight": {"SOXX": 0.015, "TSM": 0.018, "SPY": 0.006},
+        "stocks": {
+            "2317": {"code": "2317", "name": "鴻海", "close": 200.0, "turnover_twd": 9e9, "adv20_twd": 8.5e9, "inst_total_net_shares": 16_000_000, "foreign_net_shares": 12_000_000, "trust_net_shares": 4_000_000, "ret_1d": 0.01, "ret_5d": 0.03, "ret_20d": 0.08, "industry_category": "其他電子業", "is_common_stock": True, "is_financial": False, "is_punish": False, "daytrade_suspended": False},
+            "2603": {"code": "2603", "name": "長榮", "close": 180.0, "turnover_twd": 4.5e9, "adv20_twd": 4.2e9, "inst_total_net_shares": 11_000_000, "foreign_net_shares": 8_000_000, "trust_net_shares": 3_000_000, "ret_1d": 0.015, "ret_5d": 0.04, "ret_20d": 0.09, "industry_category": "航運業", "is_common_stock": True, "is_financial": False, "is_punish": False, "daytrade_suspended": False},
+            "2303": {"code": "2303", "name": "聯電", "close": 52.5, "turnover_twd": 1.8e9, "adv20_twd": 1.7e9, "inst_total_net_shares": 12_000_000, "foreign_net_shares": 10_000_000, "trust_net_shares": 2_000_000, "ret_1d": 0.008, "ret_5d": 0.025, "ret_20d": 0.06, "industry_category": "半導體業", "is_common_stock": True, "is_financial": False, "is_punish": False, "daytrade_suspended": False},
+            "0050": {"code": "0050", "name": "元大台灣50", "close": 190.0, "turnover_twd": 9e9, "adv20_twd": 8.5e9, "inst_total_net_shares": 99_000_000, "is_common_stock": False},
+            "2408": {"code": "2408", "name": "南亞科", "close": 350.0, "turnover_twd": 9e9, "adv20_twd": 8.5e9, "inst_total_net_shares": 88_000_000},
+            "2409": {"code": "2409", "name": "友達", "close": 18.0, "turnover_twd": 9e9, "adv20_twd": 8.5e9, "inst_total_net_shares": 77_000_000, "is_punish": True},
+        },
+        "punish": ["2409"],
+        "punish_codes": ["2409"],
+        "notice": [],
+        "notice_codes": [],
+    }
+    res1 = screen_candidates(facts)
+    res2 = screen_candidates(facts)
+    assert res1 == res2
+    all_codes = set(res1["swing_codes"]) | set(res1["daytrade_codes"])
+    assert len(all_codes) >= 1
+    assert {"0050", "2408", "2409"}.isdisjoint(all_codes)
+

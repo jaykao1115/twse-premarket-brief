@@ -141,7 +141,7 @@ def _extract_official_closes(market_facts: dict[str, Any]) -> dict[str, float]:
                     pass
 
     # 支援合成測試或簡化輸入
-    for key in ("official_closes", "stock_quotes"):
+    for key in ("stocks", "mi_index_stocks", "official_ohlc", "official_closes", "stock_quotes"):
         alt = market_facts.get(key)
         if isinstance(alt, dict):
             for code, val in alt.items():
@@ -151,6 +151,19 @@ def _extract_official_closes(market_facts: dict[str, Any]) -> dict[str, float]:
                 raw_px = val.get("close") if isinstance(val, dict) else val
                 try:
                     px = float(raw_px)
+                    if px > 0:
+                        prices[c] = px
+                except (TypeError, ValueError):
+                    pass
+        elif isinstance(alt, list):
+            for item in alt:
+                if not isinstance(item, dict):
+                    continue
+                c = str(item.get("code") or item.get("stock_id") or "").strip()
+                if not c or c in prices:
+                    continue
+                try:
+                    px = float(item.get("close"))
                     if px > 0:
                         prices[c] = px
                 except (TypeError, ValueError):
@@ -282,41 +295,104 @@ def verify_watchlist_semantics(
     price_checks: list[dict[str, Any]] = []
 
     wl = watchlist if isinstance(watchlist, dict) else {}
-    swing = [str(c).strip() for c in (wl.get("swing") or []) if str(c).strip()]
-    daytrade = [str(c).strip() for c in (wl.get("daytrade") or []) if str(c).strip()]
-    broker = [str(c).strip() for c in (wl.get("broker") or []) if str(c).strip()]
-    dedup = [str(c).strip() for c in (wl.get("dedup_codes") or []) if str(c).strip()]
 
+    def _extract_bucket(raw_items: Any) -> tuple[list[str], dict[str, list[float]]]:
+        codes: list[str] = []
+        item_closes: dict[str, list[float]] = {}
+        for item in raw_items or []:
+            if isinstance(item, dict):
+                c = str(item.get("code") or item.get("stock_id") or "").strip()
+                if not c:
+                    continue
+                codes.append(c)
+                for px_key in ("close", "price", "official_close"):
+                    raw_px = item.get(px_key)
+                    if raw_px is not None and not isinstance(raw_px, bool):
+                        try:
+                            px = float(raw_px)
+                            if px > 0:
+                                item_closes.setdefault(c, []).append(px)
+                                break
+                        except (TypeError, ValueError):
+                            pass
+            else:
+                c = str(item).strip()
+                if c:
+                    codes.append(c)
+        return codes, item_closes
+
+    swing, swing_closes = _extract_bucket(wl.get("swing"))
+    daytrade, daytrade_closes = _extract_bucket(wl.get("daytrade"))
+    broker, _ = _extract_bucket(wl.get("broker"))
+    has_dedup_key = "dedup_codes" in wl
+    dedup, _ = _extract_bucket(wl.get("dedup_codes"))
+
+    wl_item_closes: dict[str, list[float]] = {}
+    for src_map in (swing_closes, daytrade_closes):
+        for c, vals in src_map.items():
+            wl_item_closes.setdefault(c, []).extend(vals)
+
+    # 彙整所有可用個股資訊對照表（MI_INDEX 優先，其次 stocks / mi_index_stocks / official_ohlc）
+    stock_info_map: dict[str, dict[str, Any]] = {}
     mi_stocks = (market_facts.get("mi_index") or {}).get("stocks") or {}
+    if isinstance(mi_stocks, dict):
+        for c, info in mi_stocks.items():
+            if isinstance(info, dict):
+                stock_info_map[str(c).strip()] = info
+    for key in ("stocks", "mi_index_stocks", "official_ohlc"):
+        alt = market_facts.get(key)
+        if isinstance(alt, dict):
+            for c, info in alt.items():
+                cs = str(c).strip()
+                if cs not in stock_info_map and isinstance(info, dict):
+                    stock_info_map[cs] = info
+        elif isinstance(alt, list):
+            for info in alt:
+                if isinstance(info, dict):
+                    cs = str(info.get("code") or info.get("stock_id") or "").strip()
+                    if cs and cs not in stock_info_map:
+                        stock_info_map[cs] = info
 
     def _industry_for(code: str) -> str:
-        if isinstance(mi_stocks, dict):
-            info = mi_stocks.get(code)
-            if isinstance(info, dict):
-                return str(info.get("industry_category") or "").strip()
+        info = stock_info_map.get(code)
+        if isinstance(info, dict):
+            return str(info.get("industry_category") or "").strip()
         return ""
 
     # 1. 代號格式與普通股檢核
-    for bucket_name, codes in (("swing", swing), ("daytrade", daytrade), ("broker", broker), ("dedup_codes", dedup)):
+    buckets_to_check: list[tuple[str, list[str]]] = [
+        ("swing", swing),
+        ("daytrade", daytrade),
+        ("broker", broker),
+    ]
+    if has_dedup_key:
+        buckets_to_check.append(("dedup_codes", dedup))
+    for bucket_name, codes in buckets_to_check:
         for c in codes:
-            if not is_common_stock(c, _industry_for(c)):
+            info = stock_info_map.get(c) or {}
+            if info.get("is_common_stock") is False or not is_common_stock(c, _industry_for(c)):
                 errors.append(f"非4碼普通股代號（排除ETF/TDR）：{bucket_name} 包含 {c}")
 
-    # 2. dedup_codes 聯集與去重檢核
-    expected_union = set(swing) | set(daytrade) | set(broker)
-    if len(dedup) != len(set(dedup)):
-        errors.append("dedup_codes 含有重複代號")
-    if set(dedup) != expected_union:
-        errors.append(
-            f"跨欄位不一致：dedup_codes={sorted(set(dedup))} 與 swing|daytrade|broker={sorted(expected_union)} 不符"
-        )
+    # 2. dedup_codes 聯集與去重檢核（僅於 watchlist 明確提供 dedup_codes 時強制）
+    if has_dedup_key:
+        expected_union = set(swing) | set(daytrade) | set(broker)
+        if len(dedup) != len(set(dedup)):
+            errors.append("dedup_codes 含有重複代號")
+        if set(dedup) != expected_union:
+            errors.append(
+                f"跨欄位不一致：dedup_codes={sorted(set(dedup))} 與 swing|daytrade|broker={sorted(expected_union)} 不符"
+            )
 
     # 3. Markdown 內嵌 JSON 與 watchlist 跨產物一致性
     embedded = _extract_embedded_watchlist_json(markdown_report)
     if embedded is not None:
-        for key, actual_list in (("swing", swing), ("daytrade", daytrade), ("dedup_codes", dedup)):
+        compare_keys: list[tuple[str, list[str]]] = [("swing", swing), ("daytrade", daytrade)]
+        if has_dedup_key:
+            compare_keys.append(("dedup_codes", dedup))
+        for key, actual_list in compare_keys:
             if key in embedded and isinstance(embedded[key], list):
-                emb_set = {str(x).strip() for x in embedded[key] if str(x).strip()}
+                emb_codes, _ = _extract_bucket(embedded[key])
+                emb_set = set(emb_codes)
                 if emb_set != set(actual_list):
                     errors.append(
                         f"跨產物不一致：Markdown 內嵌 JSON {key}={sorted(emb_set)} 與 watchlist.{key}={sorted(set(actual_list))} 不符"
@@ -325,7 +401,8 @@ def verify_watchlist_semantics(
     # 4. 金融股與 Swing/Daytrade 分離檢核
     active_picks = list(dict.fromkeys(swing + daytrade))
     for c in active_picks:
-        if is_financial_stock(c, _industry_for(c)):
+        info = stock_info_map.get(c) or {}
+        if info.get("is_financial") is True or is_financial_stock(c, _industry_for(c)):
             errors.append(f"金融股違規：{c} 不得納入波段或當沖觀察清單")
 
     overlap = sorted(set(swing) & set(daytrade))
@@ -338,16 +415,30 @@ def verify_watchlist_semantics(
             errors.append(f"跨產物不一致：觀察股 {c} 未出現於 Markdown 報告中")
 
     # 6. 處置股 (punish) 與暫停現股當沖 (TWTB4U) 檢核
-    punish_codes = set((market_facts.get("punish") or {}).get("active_codes") or [])
-    punish_codes.update(str(c).strip() for c in (market_facts.get("punish_codes") or []))
+    punish_codes: set[str] = set()
+    raw_punish = market_facts.get("punish")
+    if isinstance(raw_punish, dict):
+        punish_codes.update(str(c).strip() for c in (raw_punish.get("active_codes") or []) if str(c).strip())
+    elif isinstance(raw_punish, (list, set, tuple)):
+        punish_codes.update(str(c).strip() for c in raw_punish if str(c).strip())
+    punish_codes.update(str(c).strip() for c in (market_facts.get("punish_codes") or []) if str(c).strip())
     for c in active_picks:
-        if c in punish_codes:
+        info = stock_info_map.get(c) or {}
+        if c in punish_codes or bool(info.get("is_punish", False)):
             errors.append(f"處置股違規：{c} 為現行處置有價證券，禁止納入觀察清單")
 
-    suspended_codes = set((market_facts.get("twtb4u") or {}).get("suspended_codes") or [])
-    suspended_codes.update(str(c).strip() for c in (market_facts.get("daytrade_suspended_codes") or []))
+    suspended_codes: set[str] = set()
+    raw_twtb4u = market_facts.get("twtb4u")
+    if isinstance(raw_twtb4u, dict):
+        suspended_codes.update(str(c).strip() for c in (raw_twtb4u.get("suspended_codes") or []) if str(c).strip())
+    elif isinstance(raw_twtb4u, (list, set, tuple)):
+        suspended_codes.update(str(c).strip() for c in raw_twtb4u if str(c).strip())
+    suspended_codes.update(
+        str(c).strip() for c in (market_facts.get("daytrade_suspended_codes") or []) if str(c).strip()
+    )
     for c in daytrade:
-        if c in suspended_codes:
+        info = stock_info_map.get(c) or {}
+        if c in suspended_codes or bool(info.get("daytrade_suspended", False)):
             errors.append(f"當沖暫停違規：{c} 列於 TWTB4U 暫停現股當沖清單")
 
     # 7. 官方 MI_INDEX 收盤價上限 (<= max_price) 與 >2% 價格幻覺檢核
@@ -362,8 +453,13 @@ def verify_watchlist_semantics(
             errors.append(f"價格上限違規：{c} 官方收盤價 {official_px:.2f} > {max_price:.2f}")
 
         mentioned = _extract_mentioned_prices_for_code(markdown_report, c)
+        all_reported_prices = list(mentioned)
+        for item_px in wl_item_closes.get(c, []):
+            if item_px not in all_reported_prices:
+                all_reported_prices.append(item_px)
+
         max_err_pct = 0.0
-        for p in mentioned:
+        for p in all_reported_prices:
             err_pct = abs(p - official_px) / official_px
             if err_pct > max_err_pct:
                 max_err_pct = err_pct
