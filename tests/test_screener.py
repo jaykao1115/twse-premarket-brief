@@ -230,3 +230,15 @@ def test_screen_candidates_flat_stocks_dict_and_guardrails():
     assert len(all_codes) >= 1
     assert {"0050", "2408", "2409"}.isdisjoint(all_codes)
 
+
+def test_screener_deduplicates_duplicate_input_stock_codes():
+    """Fix Spec 6: duplicate stock code rows in input cannot produce duplicate Top-K picks."""
+    universe = _make_sample_universe()
+    top_rec = dict(universe[0], code="2317", industry_rs_20d=5.0, inst_flow_5d_adv20=5.0, risk_adj_rs_20d=5.0)
+    dup_rec = dict(top_rec, code=" 2317 ")
+    res = screen_from_records([top_rec, dup_rec] + universe, as_of_date="2026-11-26")
+    assert len(res["swing_codes"]) == len(set(res["swing_codes"]))
+    assert res["swing_codes"].count("2317") <= 1
+    assert res["rejected_summary"]["swing"].get("duplicate_code", 0) >= 1
+
+

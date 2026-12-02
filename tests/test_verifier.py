@@ -221,3 +221,85 @@ def test_verifier_unwraps_nested_postmarket_candidates_dicts():
     res_mismatch = verify_watchlist_semantics(postmarket_candidates, _base_facts(), md_mismatch, max_price=300.0)
     assert res_mismatch["passed"] is False
     assert any("跨產物不一致" in e for e in res_mismatch["errors"])
+
+
+def test_verifier_two_codes_same_line_no_cross_contamination_and_preserves_iso_dates():
+    """Fix Spec 3.1: truncate at next distinct 4-digit stock code without truncating on YYYY-MM-DD dates."""
+    md_explicit = "- 2317 鴻海 (2026-11-26) 收盤價 200.0 元；2303 聯電 收盤價 50.0 元\n"
+    res_exp = verify_watchlist_semantics(_wl(["2317"], ["2303"]), _base_facts(), md_explicit, max_price=300.0)
+    assert res_exp["passed"] is True, res_exp["errors"]
+
+    md_fallback = "- 2317 鴻海，2303 聯電 50.0 元\n- 2317 鴻海 收盤價 200.0 元\n"
+    res_fb = verify_watchlist_semantics(_wl(["2317"], ["2303"]), _base_facts(), md_fallback, max_price=300.0)
+    assert res_fb["passed"] is True, res_fb["errors"]
+
+    # Date on same line must NOT truncate before a hallucinated close
+    md_date_hallucination = "- 2317 鴻海 (2026-11-26) 收盤價 120.0 元\n"
+    res_hall = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_date_hallucination, max_price=300.0)
+    assert res_hall["passed"] is False
+    assert any("價格幻覺" in e for e in res_hall["errors"])
+
+
+def test_verifier_ignores_compound_non_close_labels_and_expanded_prefixes():
+    """Fix Spec 3.2: ignore compound labels (停損參考價/停利參考價/目標參考價) and expanded prefixes."""
+    md_compound = (
+        "- 2317 鴻海 收盤價 200.0 元，停損參考價 194.0 元，停利參考價 212.0 元\n"
+        "- 2317 鴻海：停損參考價 194.0 元，目標參考價 215.0 元\n"
+    )
+    res_cmp = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_compound, max_price=300.0)
+    assert res_cmp["passed"] is True, res_cmp["errors"]
+
+    md_prefixes = (
+        "- 2317 鴻海 收盤價 200.0 元\n"
+        "- 2317 守住 195 元，守 192 元，跌至 188 元需警戒\n"
+        "- 2317 支撐 195、190 元，壓力 210/215 元\n"
+        "- 2317 篩選條件 <= 300 元且低於 250 元\n"
+    )
+    res_pre = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_prefixes, max_price=300.0)
+    assert res_pre["passed"] is True, res_pre["errors"]
+
+
+def test_verifier_markdown_tables_integer_hallucination_score_before_close_and_sl_tp_yuan():
+    """Fix Spec 3.3: header-aware table parsing catches int hallucinations, skips score cols, and ignores SL/TP 元 cols."""
+    # Integer-only hallucinated close in headerless and labelled tables
+    md_int_hall = "| 2317 | 鴻海 | 120 |\n"
+    res_int = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_int_hall, max_price=300.0)
+    assert res_int["passed"] is False
+    assert any("價格幻覺" in e for e in res_int["errors"])
+
+    # Score column before close column (labelled header) - valid and hallucinated
+    md_score_ok = (
+        "| 代號 | 名稱 | 綜合分數 | 收盤價 |\n"
+        "|---|---|---|---|\n"
+        "| 2317 | 鴻海 | 1.45 | 200.0 |\n"
+    )
+    res_score_ok = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_score_ok, max_price=300.0)
+    assert res_score_ok["passed"] is True, res_score_ok["errors"]
+
+    md_score_bad = (
+        "| 代號 | 名稱 | 綜合分數 | 收盤價 |\n"
+        "|---|---|---|---|\n"
+        "| 2317 | 鴻海 | 1.45 | 120 |\n"
+    )
+    res_score_bad = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_score_bad, max_price=300.0)
+    assert res_score_bad["passed"] is False
+    assert any("價格幻覺" in e for e in res_score_bad["errors"])
+
+    # Unlabelled value header after score header
+    md_unlabelled_score = (
+        "| 代號 | 名稱 | 綜合分數 | 欄位 |\n"
+        "|---|---|---|---|\n"
+        "| 2317 | 鴻海 | 0.92 | 200.0 |\n"
+    )
+    res_unlab = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_unlabelled_score, max_price=300.0)
+    assert res_unlab["passed"] is True, res_unlab["errors"]
+
+    # Table with 元 in SL/TP columns must NOT fall through to fallback_patterns
+    md_table_sl_tp = (
+        "| 代號 | 名稱 | 收盤價 | 停損價 | 目標價 |\n"
+        "|---|---|---|---|---|\n"
+        "| 2317 | 鴻海 | 200.0 元 | 194.0 元 | 212.0 元 |\n"
+    )
+    res_sl_tp = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_table_sl_tp, max_price=300.0)
+    assert res_sl_tp["passed"] is True, res_sl_tp["errors"]
+

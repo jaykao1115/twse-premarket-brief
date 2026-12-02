@@ -189,12 +189,12 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
     """從 Markdown 報告中擷取緊鄰特定股票代號之參考收盤報價。
 
     規則：
-    1. 優先擷取具明確參考價標籤（收盤價/最新價/參考價/股價/現價/昨收/close）之數值；
-       若該行已有明確參考價標籤，則不再將同行停損/停利/目標價誤判為收盤價。
-    2. 若該行無明確參考價標籤，則備援檢查：
-       (a) Markdown 表格同列之純小數價格儲存格（例如 `| 2317 | 鴻海 | 120.0 |`）；
-       (b) 裸 `NT$` 或 `元` 標記數值，但排除緊接於非收盤交易價位關鍵字
-           （停損/止損/停利/目標/壓力/支撐/突破/跌破/區間/上限/門檻/成本/買進/賣出/站穩/回測/至/到/~/-）之後的數值。
+    1. 單行片段於遇到下一個不同 4 碼股票代號時截斷（避免跨代號污染），但保留日期（YYYY-MM-DD 等）。
+    2. 優先擷取具明確參考價標籤（收盤價/最新價/參考價/股價/現價/昨收/close）之數值，
+       但排除複合非收盤標籤（如停損參考價/停利參考價/目標參考價）。
+    3. Markdown 表格列採用表頭感知解析（同時支援整數與小數價格），
+       優先僅擷取收盤/參考價欄，否則跳過分數/停損/目標等非收盤欄位，並避免落入一般 `元` 備援掃描。
+    4. 非表格且無明確參考價標籤時，備援檢查裸 `NT$` 或 `元` 數值，但排除非收盤交易價位前綴。
     """
     found: list[float] = []
     if not markdown_report:
@@ -204,25 +204,75 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
         r"(?:收盤價?|最新價|參考價|股價|現價|昨收|close)\s*[:：約為\s]*(?:NT\$|\$)?\s*(\d+(?:\.\d+)?)",
         re.IGNORECASE,
     )
+    explicit_compound_guard_pat = re.compile(
+        r"(?:停損|止損|停利|目標|壓力|支撐|突破|跌破|區間|上限|門檻|成本|買進|賣出|進場|出場|站穩|回測|守住?|跌至)\s*$"
+    )
     fallback_patterns = [
         re.compile(r"(?:NT\$)\s*(\d+(?:\.\d+)?)", re.IGNORECASE),
         re.compile(r"(\d+(?:\.\d+)?)\s*元"),
     ]
     non_close_prefix_pat = re.compile(
-        r"(?:停損|止損|停利|目標|壓力|支撐|突破|跌破|區間|上限|門檻|成本|買進|賣出|站穩|回測|至|到|~|-)"
-        r"\s*(?:價|點|位|在|於|約|為|[:：])*\s*(?:NT\$|\$)?\s*$"
+        r"(?:停損|止損|停利|目標|壓力|支撐|突破|跌破|區間|上限|門檻|成本|買進|賣出|進場|出場|站穩|回測|守住?|跌至|低於|高於|<=|>=|≤|≥|、|/|至|到|~|-)"
+        r"\s*(?:參考)?(?:價|點|位|在|於|約|為|[:：])*\s*(?:NT\$|\$)?\s*$"
     )
-    table_decimal_cell_pat = re.compile(r"^(?:NT\$|\$)?\s*(\d+\.\d+)\s*元?$", re.IGNORECASE)
+    next_code_pat = re.compile(
+        r"(?<!\d)(?<!NT\$)(?<!\$)([1-9]\d{3})(?!\d|\.\d|\s*(?:元|張|股|億|萬|點|%|年|[-/.]\d))"
+    )
+    price_label_before_num_pat = re.compile(
+        r"(?:收盤價?|最新價|參考價|股價|現價|昨收|close|停損|止損|停利|目標|壓力|支撐|突破|跌破|站穩|回測|守住?|跌至|低於|高於|<=|>=|≤|≥)"
+        r"\s*(?:參考)?(?:價|點|位|在|於|約|為|[:：])*\s*(?:NT\$|\$)?\s*$",
+        re.IGNORECASE,
+    )
+    table_num_cell_pat = re.compile(r"^(?:NT\$|\$)?\s*(\d+(?:\.\d+)?)\s*元?$", re.IGNORECASE)
+    table_divider_cell_pat = re.compile(r"^:?-{2,}:?$")
+    close_header_pat = re.compile(
+        r"(?:收盤|最新價|參考價|股價|現價|昨收|價格|close|price)",
+        re.IGNORECASE,
+    )
+    close_header_exclude_pat = re.compile(
+        r"(?:停損|止損|停利|目標|壓力|支撐|分數|評分|score|殖利率|本益比|淨值比|漲跌|報酬|成交|量|額|排名|rank)",
+        re.IGNORECASE,
+    )
+    non_price_header_pat = re.compile(
+        r"(?:分數|評分|score|排名|rank|停損|止損|停利|目標|壓力|支撐|本益比|殖利率|淨值比|漲跌|報酬|成交|量|額|%)",
+        re.IGNORECASE,
+    )
+
+    def _split_md_row(line: str) -> list[str]:
+        s = line.strip().removeprefix("|").removesuffix("|")
+        return [c.strip() for c in s.split("|")]
+
+    def _is_divider_row(cells: list[str]) -> bool:
+        non_empty = [c for c in cells if c]
+        return len(non_empty) >= 2 and all(table_divider_cell_pat.match(c) for c in non_empty)
+
+    lines = markdown_report.splitlines()
 
     for m in re.finditer(rf"(?<!\d){re.escape(code)}(?!\d)", markdown_report):
-        # 擷取代號後方同一行最多 200 字元內的片段
-        rest = markdown_report[m.end() : m.end() + 200]
-        newline_idx = rest.find("\n")
-        snippet = rest[:newline_idx] if newline_idx >= 0 else rest
+        # 取得包含該代號的完整行
+        line_start = markdown_report.rfind("\n", 0, m.start()) + 1
+        line_end = markdown_report.find("\n", m.end())
+        if line_end < 0:
+            line_end = len(markdown_report)
+        full_line = markdown_report[line_start:line_end].rstrip("\r")
 
-        # 1. 優先比對明確參考價標籤
+        # 擷取代號後方同一行最多 200 字元內的片段，並於下一個不同 4 碼代號前截斷
+        snippet = markdown_report[m.end() : min(line_end, m.end() + 200)].rstrip("\r")
+        for nc in next_code_pat.finditer(snippet):
+            if nc.group(1) == code:
+                continue
+            before_nc = snippet[: nc.start()]
+            if re.search(r"(?:NT\$|\$)\s*$", before_nc) or price_label_before_num_pat.search(before_nc):
+                continue
+            snippet = before_nc
+            break
+
+        # 1. 優先比對明確參考價標籤（排除複合非收盤標籤如「停損參考價」）
         explicit_vals: list[float] = []
         for pm in explicit_pat.finditer(snippet):
+            pre = snippet[max(0, pm.start() - 8) : pm.start()]
+            if explicit_compound_guard_pat.search(pre):
+                continue
             try:
                 val = float(pm.group(1))
                 if val > 0:
@@ -233,24 +283,95 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
             found.extend(explicit_vals)
             continue
 
-        # 2. 無明確參考價標籤時，執行備援擷取（Markdown 表格價格欄 + 排除非收盤關鍵字之 NT$/元）
-        line_vals: list[float] = []
+        # 2. Markdown 表格列（表頭感知 + 同時支援整數與小數價格，命中結構化表格後不再落入 fallback_patterns）
+        if "|" in full_line:
+            row_cells = _split_md_row(full_line)
+            if len(row_cells) >= 2:
+                rel_offset = m.start() - line_start
+                pipes_before = full_line[:rel_offset].count("|")
+                code_col_idx = max(0, pipes_before - (1 if full_line.lstrip().startswith("|") else 0))
 
-        if "|" in snippet:
-            for cell in snippet.split("|"):
-                cell_str = cell.strip()
-                if not cell_str:
+                # 向上尋找緊鄰之表格表頭列（跳過 |---|---| 分隔列）
+                cur_line_idx = markdown_report.count("\n", 0, line_start)
+                header_cells: list[str] | None = None
+                k = cur_line_idx - 1
+                top_pipe_idx: int | None = None
+                while k >= 0 and "|" in lines[k]:
+                    top_pipe_idx = k
+                    cand_cells = _split_md_row(lines[k])
+                    if _is_divider_row(cand_cells):
+                        if k - 1 >= 0 and "|" in lines[k - 1]:
+                            header_cells = _split_md_row(lines[k - 1])
+                        break
+                    k -= 1
+                if header_cells is None and top_pipe_idx is not None and top_pipe_idx < cur_line_idx:
+                    top_cells = _split_md_row(lines[top_pipe_idx])
+                    if len(top_cells) == len(row_cells) and not any(
+                        table_num_cell_pat.match(c.strip("*` ")) for c in top_cells if c
+                    ):
+                        header_cells = top_cells
+
+                has_matching_header = bool(header_cells and len(header_cells) == len(row_cells))
+                table_vals: list[float] = []
+                structured_table_handled = False
+
+                if has_matching_header and header_cells is not None:
+                    close_cols = [
+                        idx
+                        for idx, h in enumerate(header_cells)
+                        if idx != code_col_idx
+                        and close_header_pat.search(h)
+                        and not close_header_exclude_pat.search(h)
+                    ]
+                    if close_cols:
+                        structured_table_handled = True
+                        for idx in close_cols:
+                            cell_clean = row_cells[idx].strip("*` ").strip()
+                            cm = table_num_cell_pat.match(cell_clean)
+                            if cm:
+                                try:
+                                    val = float(cm.group(1))
+                                    if val > 0 and val not in table_vals:
+                                        table_vals.append(val)
+                                except ValueError:
+                                    continue
+                    else:
+                        # 無明確收盤表頭（例如未標註欄位名稱或僅含非收盤表頭）：跳過代碼欄與非價格表頭欄，取第一個數值欄
+                        structured_table_handled = True
+                        for idx in range(code_col_idx + 1, len(row_cells)):
+                            if non_price_header_pat.search(header_cells[idx]):
+                                continue
+                            cell_clean = row_cells[idx].strip("*` ").strip()
+                            cm = table_num_cell_pat.match(cell_clean)
+                            if cm:
+                                try:
+                                    val = float(cm.group(1))
+                                    if val > 0:
+                                        table_vals.append(val)
+                                        break
+                                except ValueError:
+                                    continue
+                else:
+                    # 無表頭表格列：跳過代碼欄，取第一個純數字/價格儲存格
+                    for idx in range(code_col_idx + 1, len(row_cells)):
+                        cell_clean = row_cells[idx].strip("*` ").strip()
+                        cm = table_num_cell_pat.match(cell_clean)
+                        if cm:
+                            try:
+                                val = float(cm.group(1))
+                                if val > 0:
+                                    table_vals.append(val)
+                                    structured_table_handled = True
+                                    break
+                            except ValueError:
+                                continue
+
+                if table_vals or structured_table_handled:
+                    found.extend(table_vals)
                     continue
-                cm = table_decimal_cell_pat.match(cell_str)
-                if cm:
-                    try:
-                        val = float(cm.group(1))
-                        if val > 0:
-                            line_vals.append(val)
-                            break  # 僅取表格列中第一個純小數報價欄，避免誤抓後續停損/目標/倍數欄位
-                    except ValueError:
-                        continue
 
+        # 3. 非表格且無明確參考價標籤時，執行備援擷取（排除非收盤關鍵字之 NT$/元）
+        line_vals: list[float] = []
         for pat in fallback_patterns:
             for pm in pat.finditer(snippet):
                 prefix = snippet[max(0, pm.start() - 16) : pm.start()]

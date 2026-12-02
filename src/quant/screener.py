@@ -507,9 +507,15 @@ def _score_and_select(
 
     eligible: list[dict[str, Any]] = []
     rejected: dict[str, int] = {}
+    seen_codes: set[str] = set()
     for rec in records:
+        norm_code = str(rec.get("code", "")).strip()
+        if norm_code and norm_code in seen_codes:
+            rejected["duplicate_code"] = rejected.get("duplicate_code", 0) + 1
+            continue
         ok, reason = _passes_guardrails(rec, strategy_cfg, exclude_codes=exclude_codes)
         if ok:
+            seen_codes.add(norm_code)
             eligible.append(rec)
         else:
             key = reason or "unknown"
@@ -526,7 +532,7 @@ def _score_and_select(
     z_by_factor: dict[str, dict[str, float]] = {}
     for fname in factors:
         raw_map = {
-            str(r["code"]): float(r[fname])
+            str(r["code"]).strip(): float(r[fname])
             for r in eligible
             if _is_finite(r.get(fname))
         }
@@ -535,7 +541,7 @@ def _score_and_select(
     min_score = (strategy_cfg.get("anti_chase_filters") or {}).get("min_score_threshold")
     scored: list[dict[str, Any]] = []
     for rec in eligible:
-        code = str(rec["code"])
+        code = str(rec["code"]).strip()
         weighted_sum = 0.0
         used_weight = 0.0
         factor_scores: dict[str, float] = {}

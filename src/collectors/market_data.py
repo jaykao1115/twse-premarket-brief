@@ -111,6 +111,32 @@ def _roc_to_iso(raw_date: str) -> str | None:
     return f"{y:04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
 
 
+def _normalize_payload_date(raw: Any) -> str | None:
+    """將 TWSE payload 日期（YYYYMMDD、YYYY-MM-DD、YYYY/MM/DD 或民國年）正規化並驗證為 YYYY-MM-DD。"""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    cand: str | None = None
+    m8 = re.match(r"^(\d{4})(\d{2})(\d{2})$", s)
+    if m8:
+        cand = f"{m8.group(1)}-{m8.group(2)}-{m8.group(3)}"
+    else:
+        m_iso = re.match(r"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})$", s)
+        if m_iso:
+            cand = f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+        else:
+            cand = _roc_to_iso(s)
+    if not cand:
+        return None
+    try:
+        datetime.strptime(cand, "%Y-%m-%d")
+        return cand
+    except ValueError:
+        return None
+
+
 def _is_financial_code(code: str) -> bool:
     if code in NON_FINANCIAL_28_58_EXCEPTIONS:
         return False
@@ -275,7 +301,7 @@ def fetch_yahoo_quote(
             meta = result.get("meta", {})
             quote_list = result.get("indicators", {}).get("quote") or [{}]
             raw_closes = (quote_list[0] or {}).get("close") or []
-            closes = [float(c) for c in raw_closes if _parse_num(c) is not None]
+            closes = [val for c in raw_closes if (val := _parse_num(c)) is not None]
 
             price = _parse_num(meta.get("regularMarketPrice"))
             if price is None and closes:
@@ -583,40 +609,66 @@ def fetch_taifex_night_futures(target_date: str | None = None) -> dict[str, Any]
 
         parsed_dates: list[str] = []
         contract_dates: dict[str, list[str]] = {}
+        contract_has_missing_date: dict[str, bool] = {}
         for r in selected:
             c = str(r.get("Contract", "")).strip()
             raw_d = str(r.get("Date", "")).strip()
             norm_d: str | None = None
-            if re.match(r"^\d{8}$", raw_d):
-                norm_d = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
-            elif re.match(r"^\d{4}-\d{2}-\d{2}$", raw_d):
-                norm_d = raw_d
+            cand: str | None = None
+            m8 = re.match(r"^(\d{4})(\d{2})(\d{2})$", raw_d)
+            m_sep = re.match(r"^(\d{4})[-/](\d{2})[-/](\d{2})$", raw_d)
+            if m8:
+                cand = f"{m8.group(1)}-{m8.group(2)}-{m8.group(3)}"
+            elif m_sep:
+                cand = f"{m_sep.group(1)}-{m_sep.group(2)}-{m_sep.group(3)}"
+            if cand:
+                try:
+                    datetime.strptime(cand, "%Y-%m-%d")
+                    norm_d = cand
+                except ValueError:
+                    norm_d = None
             if norm_d:
                 parsed_dates.append(norm_d)
                 contract_dates.setdefault(c, []).append(norm_d)
+            else:
+                contract_has_missing_date[c] = True
 
         latest_date = max(parsed_dates) if parsed_dates else None
         oldest_date = min(parsed_dates) if parsed_dates else None
         stale_contracts: list[str] = []
         is_stale = False
-        if target_date and parsed_dates:
+        if target_date:
             try:
                 t_dt = datetime.strptime(target_date, "%Y-%m-%d")
+            except ValueError:
+                t_dt = None
+            if t_dt is None or not parsed_dates:
+                stale_contracts = list(contracts_present)
+                is_stale = True
+            else:
                 for c in contracts_present:
                     c_dates = contract_dates.get(c) or []
-                    if not c_dates:
+                    if not c_dates or contract_has_missing_date.get(c, False):
                         stale_contracts.append(c)
                         continue
-                    c_oldest = min(c_dates)
-                    c_dt = datetime.strptime(c_oldest, "%Y-%m-%d")
-                    c_diff = (t_dt - c_dt).days
-                    if c_diff > 4 or c_diff < 0:
+                    c_is_stale = False
+                    for d in c_dates:
+                        c_dt = datetime.strptime(d, "%Y-%m-%d")
+                        c_diff = (t_dt - c_dt).days
+                        if c_diff > 4 or c_diff < 0:
+                            c_is_stale = True
+                            break
+                    if c_is_stale:
                         stale_contracts.append(c)
                 o_dt = datetime.strptime(oldest_date, "%Y-%m-%d")
                 o_diff = (t_dt - o_dt).days
                 is_stale = bool(stale_contracts) or (o_diff > 4 or o_diff < 0)
-            except ValueError:
-                is_stale = False
+        elif any(contract_has_missing_date.values()) or not parsed_dates:
+            stale_contracts = [
+                c for c in contracts_present
+                if contract_has_missing_date.get(c, False) or not contract_dates.get(c)
+            ]
+            is_stale = True
 
         has_after_market = any(
             str(r.get("TradingSession", "")).strip() == "AfterMarket" for r in selected
@@ -713,18 +765,25 @@ def parse_mi_index_payload(payload: dict[str, Any], date_iso: str) -> dict[str, 
                 )
 
                 dir_raw = str(row[9])
+                dir_text = re.sub(r"<[^>]*>", "", dir_raw).strip()
+                dir_upper = dir_text.upper()
                 chg_abs = _parse_num(row[10]) or 0.0
-                if "-" in dir_raw or "green" in dir_raw.lower():
-                    signed_chg = -abs(chg_abs)
-                elif "+" in dir_raw or "red" in dir_raw.lower():
-                    signed_chg = abs(chg_abs)
-                elif "X" in dir_raw.upper():
+                is_ex_div = ("X" in dir_upper) or ("除權" in dir_text) or ("除息" in dir_text)
+                if is_ex_div:
                     signed_chg = 0.0
+                elif "-" in dir_text or "－" in dir_text or "−" in dir_text:
+                    signed_chg = -abs(chg_abs)
+                elif "+" in dir_text or "＋" in dir_text:
+                    signed_chg = abs(chg_abs)
+                elif "green" in dir_raw.lower():
+                    signed_chg = -abs(chg_abs)
+                elif "red" in dir_raw.lower():
+                    signed_chg = abs(chg_abs)
                 else:
                     signed_chg = chg_abs
 
                 prev_est = close_px - signed_chg
-                ret_1d = (signed_chg / prev_est) if (prev_est and prev_est > 0 and "X" not in dir_raw.upper()) else None
+                ret_1d = (signed_chg / prev_est) if (not is_ex_div and prev_est and prev_est > 0) else None
 
                 stocks[code] = {
                     "code": code,
@@ -766,13 +825,16 @@ def fetch_twse_mi_index(
     url = f"https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?response=json&date={ymd}&type=ALLBUT0999"
     try:
         payload = _http_get_json(url, timeout=20)
-        parsed = parse_mi_index_payload(payload, trade_date_iso)
-        if parsed["stocks"]:
-            return parsed
+        payload_iso = _normalize_payload_date(payload.get("date")) if isinstance(payload, dict) else None
+        if payload_iso and payload_iso > trade_date_iso:
+            mi_err = f"MI_INDEX returned future date {payload_iso} > {trade_date_iso}"
+        else:
+            parsed = parse_mi_index_payload(payload, trade_date_iso)
+            if parsed["stocks"]:
+                return parsed
+            mi_err = "MI_INDEX returned no stocks"
     except Exception as exc:
         mi_err = str(exc)
-    else:
-        mi_err = "MI_INDEX returned no stocks"
 
     if allow_stock_day_all_fallback:
         try:
@@ -881,6 +943,15 @@ def fetch_twse_mi_margn(trade_date_iso: str | None) -> dict[str, Any]:
     url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&date={ymd}&selectType=ALL"
     try:
         payload = _http_get_json(url, timeout=18)
+        payload_iso = _normalize_payload_date(payload.get("date")) if isinstance(payload, dict) else None
+        if payload_iso and payload_iso > trade_date_iso:
+            return {
+                "status": "無法確認",
+                "date": trade_date_iso,
+                "source": "TWSE MI_MARGN",
+                "by_code": {},
+                "error": f"future payload date {payload_iso} > {trade_date_iso}",
+            }
         return parse_mi_margn_payload(payload, trade_date_iso)
     except Exception as exc:
         return {"status": "無法確認", "date": trade_date_iso, "source": "TWSE MI_MARGN", "by_code": {}, "error": str(exc)}
@@ -933,6 +1004,15 @@ def fetch_twse_bwibbu(trade_date_iso: str | None) -> dict[str, Any]:
     url = f"https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?response=json&date={ymd}&selectType=ALL"
     try:
         payload = _http_get_json(url, timeout=18)
+        payload_iso = _normalize_payload_date(payload.get("date")) if isinstance(payload, dict) else None
+        if payload_iso and payload_iso > trade_date_iso:
+            return {
+                "status": "無法確認",
+                "date": trade_date_iso,
+                "source": "TWSE BWIBBU_d",
+                "by_code": {},
+                "error": f"future payload date {payload_iso} > {trade_date_iso}",
+            }
         return parse_bwibbu_payload(payload, trade_date_iso)
     except Exception as exc:
         return {"status": "無法確認", "date": trade_date_iso, "source": "TWSE BWIBBU_d", "by_code": {}, "error": str(exc)}
@@ -987,6 +1067,16 @@ def fetch_twse_twtb4u(trade_date_iso: str | None) -> dict[str, Any]:
     url = f"https://www.twse.com.tw/rwd/zh/dayTrading/TWTB4U?response=json&date={ymd}"
     try:
         payload = _http_get_json(url, timeout=18)
+        payload_iso = _normalize_payload_date(payload.get("date")) if isinstance(payload, dict) else None
+        if payload_iso and payload_iso > trade_date_iso:
+            return {
+                "status": "無法確認",
+                "date": trade_date_iso,
+                "source": "TWSE TWTB4U",
+                "by_code": {},
+                "suspended_codes": [],
+                "error": f"future payload date {payload_iso} > {trade_date_iso}",
+            }
         return parse_twtb4u_payload(payload, trade_date_iso)
     except Exception as exc:
         return {

@@ -347,3 +347,152 @@ def test_official_twse_parsers_and_graceful_degradation():
         assert md.fetch_twse_twtb4u("2026-11-26")["status"] == "無法確認"
         assert md.fetch_twse_punish("2026-11-27", "2026-11-26")["status"] == "無法確認"
         assert md.fetch_twse_notice("2026-11-26")["status"] == "無法確認"
+
+
+def test_premarket_twse_fetchers_reject_future_payload_dates():
+    """Fix Spec 2: MI_INDEX, MI_MARGN, BWIBBU_d, TWTB4U reject payload dated > trade_date_iso."""
+    mi_future = {
+        "stat": "OK",
+        "date": "20261127",
+        "tables": [
+            {
+                "title": "每日收盤行情(全部(不含權證、牛熊證))",
+                "data": [
+                    ["2317", "鴻海", "40000000", "20000", "8000000000", "200.0", "202.0", "199.0", "201.0", "+", "1.0", "200.5", "500", "201.0", "400"],
+                ],
+            }
+        ],
+    }
+    margn_future = {
+        "stat": "OK",
+        "date": "20261127",
+        "tables": [{"title": "融資融券彙總", "data": [["2317", "鴻海", "100", "50", "0", "1000", "1050", "5000", "10", "5", "0", "200", "205", "1000", "0", ""]]}],
+    }
+    bw_future = {
+        "stat": "OK",
+        "date": "20261127",
+        "fields": ["證券代號", "證券名稱", "殖利率(%)", "股利年度", "本益比", "股價淨值比", "財報年/季"],
+        "data": [["2317", "鴻海", "2.75", "114", "15.20", "1.85", "115/3"]],
+    }
+    twtb_future = {
+        "stat": "OK",
+        "date": "20261127",
+        "tables": [
+            {
+                "title": "當日沖銷交易標的及成交量值",
+                "fields": ["證券代號", "證券名稱", "暫停現股賣出後現款買進當沖註記", "當日沖銷交易成交股數", "當日沖銷交易買進成交金額", "當日沖銷交易賣出成交金額"],
+                "data": [["2317", "鴻海", "", "100000", "20000000", "20100000"]],
+            }
+        ],
+    }
+
+    with patch.object(md, "_http_get_json", return_value=mi_future):
+        res_mi = md.fetch_twse_mi_index("2026-11-26", allow_stock_day_all_fallback=False)
+        assert res_mi["status"] == "無法確認"
+        assert res_mi["stocks"] == {}
+
+    with patch.object(md, "_http_get_json", return_value=margn_future):
+        res_mg = md.fetch_twse_mi_margn("2026-11-26")
+        assert res_mg["status"] == "無法確認"
+        assert res_mg["by_code"] == {}
+
+    with patch.object(md, "_http_get_json", return_value=bw_future):
+        res_bw = md.fetch_twse_bwibbu("2026-11-26")
+        assert res_bw["status"] == "無法確認"
+        assert res_bw["by_code"] == {}
+
+    with patch.object(md, "_http_get_json", return_value=twtb_future):
+        res_tb = md.fetch_twse_twtb4u("2026-11-26")
+        assert res_tb["status"] == "無法確認"
+        assert res_tb["by_code"] == {}
+
+
+def test_taifex_rejects_empty_unparseable_invalid_and_partial_missing_dates():
+    """Fix Spec 4: empty, unparseable, invalid calendar (20269999), and partial missing dates MUST be flagged stale."""
+    cases = [
+        (
+            "all_empty",
+            [
+                {"Date": "", "Contract": "TX", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+                {"Date": "", "Contract": "TE", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+            ],
+            {"TX", "TE"},
+        ),
+        (
+            "all_unparseable",
+            [
+                {"Date": "N/A", "Contract": "TX", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+            ],
+            {"TX"},
+        ),
+        (
+            "invalid_calendar_8digit",
+            [
+                {"Date": "20269999", "Contract": "TX", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+            ],
+            {"TX"},
+        ),
+        (
+            "partial_missing_same_contract",
+            [
+                {"Date": "20261126", "Contract": "TX", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+                {"Date": "", "Contract": "TX", "ContractMonth(Week)": "202612", "TradingSession": "AfterMarket"},
+                {"Date": "20261126", "Contract": "TE", "ContractMonth(Week)": "202612", "TradingSession": "Regular"},
+            ],
+            {"TX"},
+        ),
+    ]
+    for label, rows, expected_stale in cases:
+        with patch.object(md, "_http_get_json", return_value=rows):
+            res = md.fetch_taifex_night_futures(target_date="2026-11-27")
+        assert res["is_stale"] is True, label
+        assert ("過期" in res["status"] or "待核實" in res["status"]), label
+        assert expected_stale.issubset(set(res["stale_contracts"])), (label, res["stale_contracts"])
+
+
+def test_mi_index_html_sign_stripping_and_yahoo_comma_close_strings():
+    """Fix Spec 7: strip HTML tags before sign detection in MI_INDEX and parse comma-formatted Yahoo close strings."""
+    mi_payload = {
+        "stat": "OK",
+        "tables": [
+            {
+                "title": "115年11月26日 每日收盤行情(全部(不含權證、牛熊證))",
+                "data": [
+                    # CSS hyphen in font-weight must NOT flip '+' to '-'
+                    ["2317", "鴻海", "40000000", "20000", "8000000000", "200.0", "206.0", "199.0", "205.0", '<p style="font-weight:bold;color:red">+</p>', "5.0", "204.5", "500", "205.0", "400"],
+                    # CSS hyphen in text-align must NOT flip 'X' to '-'
+                    ["2603", "長榮", "20000000", "10000", "4000000000", "195.0", "198.0", "194.0", "196.0", '<p style="text-align:center">X</p>', "5.0", "195.5", "100", "196.0", "100"],
+                ],
+            }
+        ],
+    }
+    parsed = md.parse_mi_index_payload(mi_payload, "2026-11-26")
+    assert parsed["stocks"]["2317"]["change"] == 5.0
+    assert parsed["stocks"]["2317"]["ret_1d"] == round(5.0 / 200.0, 6)
+    assert parsed["stocks"]["2603"]["change"] == 0.0
+    assert parsed["stocks"]["2603"]["ret_1d"] is None
+
+    yahoo_payload = {
+        "chart": {
+            "result": [
+                {
+                    "meta": {
+                        "regularMarketPrice": "1,100.0",
+                        "marketState": "CLOSED",
+                        "regularMarketTime": 1764200000,
+                        "currency": "USD",
+                    },
+                    "indicators": {
+                        "quote": [{"close": ["1,050.0", "1,100.0"]}],
+                    },
+                }
+            ]
+        }
+    }
+    sym = {"symbol": "TSM", "name": "台積電 ADR", "category": "Taiwan ADR"}
+    with patch.object(md, "_http_get_json", return_value=yahoo_payload):
+        q = md.fetch_yahoo_quote(sym, target_date="2026-11-27")
+    assert q["prev_close"] == 1050.0
+    assert q["price"] == 1100.0
+    assert q["change"] == 50.0
+
