@@ -360,9 +360,15 @@ def _enrich_record_factors(records: list[dict[str, Any]]) -> tuple[list[dict[str
     enriched: list[dict[str, Any]] = []
     degraded: set[str] = set()
 
-    # 若未提供 industry_rs_20d 但有 industry_category 與 ret_20d，計算同產業平均 20 日報酬
+    # 若未提供 industry_rs_20d 但有 industry_category 與 ret_20d，計算同產業平均 20 日報酬（依正規化代號去重避免重複列加權）
     ind_rets: dict[str, list[float]] = {}
+    seen_ind_codes: set[str] = set()
     for rec in records:
+        norm_code = str(rec.get("code", "")).strip()
+        if norm_code:
+            if norm_code in seen_ind_codes:
+                continue
+            seen_ind_codes.add(norm_code)
         ind = str(rec.get("industry_category", "")).strip()
         if ind and _is_finite(rec.get("ret_20d")):
             ind_rets.setdefault(ind, []).append(float(rec["ret_20d"]))
@@ -510,12 +516,13 @@ def _score_and_select(
     seen_codes: set[str] = set()
     for rec in records:
         norm_code = str(rec.get("code", "")).strip()
-        if norm_code and norm_code in seen_codes:
-            rejected["duplicate_code"] = rejected.get("duplicate_code", 0) + 1
-            continue
+        if norm_code:
+            if norm_code in seen_codes:
+                rejected["duplicate_code"] = rejected.get("duplicate_code", 0) + 1
+                continue
+            seen_codes.add(norm_code)
         ok, reason = _passes_guardrails(rec, strategy_cfg, exclude_codes=exclude_codes)
         if ok:
-            seen_codes.add(norm_code)
             eligible.append(rec)
         else:
             key = reason or "unknown"
@@ -697,7 +704,19 @@ def screen_from_market_facts(
 
     t86_map = (market_facts.get("twse_t86_latest") or {}).get("by_code") or {}
     bwibbu_map = (market_facts.get("bwibbu") or {}).get("by_code") or {}
-    twtb4u_map = (market_facts.get("twtb4u") or {}).get("by_code") or {}
+    raw_twtb4u = market_facts.get("twtb4u")
+    twtb4u_by_code = raw_twtb4u.get("by_code") if isinstance(raw_twtb4u, dict) else None
+    twtb4u_map = twtb4u_by_code if isinstance(twtb4u_by_code, dict) else {}
+    suspended_codes: set[str] = set()
+    if isinstance(raw_twtb4u, dict):
+        suspended_codes.update(
+            str(c).strip() for c in (raw_twtb4u.get("suspended_codes") or []) if str(c).strip()
+        )
+    elif isinstance(raw_twtb4u, (list, set, tuple)):
+        suspended_codes.update(str(c).strip() for c in raw_twtb4u if str(c).strip())
+    suspended_codes.update(
+        str(c).strip() for c in (market_facts.get("daytrade_suspended_codes") or []) if str(c).strip()
+    )
 
     punish_codes: set[str] = set()
     raw_punish = market_facts.get("punish")
@@ -768,7 +787,8 @@ def screen_from_market_facts(
                     if val_row.get("dividend_yield") is not None
                     else px.get("dividend_yield")
                 ),
-                "daytrade_suspended": bool(dt_row.get("daytrade_suspended", False))
+                "daytrade_suspended": (c in suspended_codes)
+                or bool(dt_row.get("daytrade_suspended", False))
                 or bool(px.get("daytrade_suspended", False)),
                 "is_punish": (c in punish_codes) or bool(px.get("is_punish", False)),
                 "is_notice": (c in notice_codes) or bool(px.get("is_notice", False)),

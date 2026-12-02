@@ -496,3 +496,40 @@ def test_mi_index_html_sign_stripping_and_yahoo_comma_close_strings():
     assert q["price"] == 1100.0
     assert q["change"] == 50.0
 
+
+def test_t86_rejects_slash_and_roc_target_dates_finmind_empty_date_and_bwibbu_none_table() -> None:
+    """Iter 2 Fix Spec 3: reject slash/ROC T86 target_date, reject empty FinMind dates, and guard non-dict BWIBBU table."""
+    target_dt = datetime(2026, 11, 27, tzinfo=TAIPEI_TZ)
+    for bad_date in ("2026/11/27", "115/11/27"):
+        payload = {
+            "stat": "OK",
+            "date": bad_date,
+            "fields": ["證券代號", "證券名稱", "外陸資買賣超股數(不含外資自營商)", "三大法人買賣超股數"],
+            "data": [["2330", "台積電", "5,000", "5,000"]],
+        }
+        with patch.object(md, "_http_get_json", return_value=payload):
+            res = md.fetch_twse_latest_t86_summary(target_dt)
+        assert res["status"] == "無法確認", bad_date
+        assert res["by_code"] == {}, bad_date
+
+    # FinMind US quote must ignore empty / malformed date rows rather than treating "" < target_date as valid
+    fm_payload = {
+        "msg": "success",
+        "data": [
+            {"date": "", "close": 100.0},
+            {"date": "bad-date", "close": 101.0},
+            {"date": "2026-11-26", "close": 105.0},
+        ],
+    }
+    sym = {"symbol": "SOXX", "name": "SOXX", "category": "US ETF"}
+    with patch.object(md, "_http_get_json", return_value=fm_payload):
+        fm_res = md.fetch_finmind_us_quote(sym, target_date="2026-11-27")
+    assert fm_res["quote_status"] == "無法確認"
+    assert fm_res["price"] is None
+
+    # parse_bwibbu_payload must safely handle tables=[None] without raising AttributeError
+    bw_none = md.parse_bwibbu_payload({"stat": "OK", "tables": [None]}, "2026-11-26")
+    assert bw_none["status"] == "無法確認"
+    assert bw_none["by_code"] == {}
+
+

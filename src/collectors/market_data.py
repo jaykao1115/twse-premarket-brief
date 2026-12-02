@@ -231,20 +231,22 @@ def fetch_finmind_us_quote(
     try:
         payload = _http_get_json(url, timeout=15)
         rows = payload.get("data") or []
-        valid_rows = [
-            r for r in rows
-            if str(r.get("date", "")) < target_date and _parse_num(r.get("close")) is not None
-        ]
-        valid_rows.sort(key=lambda r: str(r.get("date", "")))
+        valid_rows: list[tuple[str, dict[str, Any]]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            d_iso = _normalize_payload_date(r.get("date"))
+            if d_iso is not None and d_iso < target_date and _parse_num(r.get("close")) is not None:
+                valid_rows.append((d_iso, r))
+        valid_rows.sort(key=lambda item: item[0])
         if len(valid_rows) < 2:
             raise ValueError(f"FinMind USStockPrice returned insufficient bars (<2) for {fm_sym}")
-        prev_row = valid_rows[-2]
-        last_row = valid_rows[-1]
+        prev_row = valid_rows[-2][1]
+        last_date, last_row = valid_rows[-1]
         price = _parse_num(last_row.get("close"))
         prev_close = _parse_num(prev_row.get("close"))
         change = (price - prev_close) if (price is not None and prev_close is not None) else None
         change_pct = (change / prev_close * 100.0) if (change is not None and prev_close) else None
-        last_date = str(last_row.get("date", ""))
         return {
             **base,
             "price": round(price, 4) if price is not None else None,
@@ -465,12 +467,7 @@ def fetch_twse_latest_t86_summary(
         try:
             payload = _http_get_json(url, timeout=18)
             if payload.get("stat") == "OK" and payload.get("data"):
-                raw_payload_date = str(payload.get("date") or "").strip()
-                payload_iso: str | None = None
-                if re.match(r"^\d{8}$", raw_payload_date):
-                    payload_iso = f"{raw_payload_date[:4]}-{raw_payload_date[4:6]}-{raw_payload_date[6:8]}"
-                elif re.match(r"^\d{4}-\d{2}-\d{2}$", raw_payload_date):
-                    payload_iso = raw_payload_date
+                payload_iso = _normalize_payload_date(payload.get("date"))
                 if payload_iso and payload_iso >= target_iso:
                     cursor -= timedelta(days=1)
                     continue
@@ -964,10 +961,11 @@ def parse_bwibbu_payload(payload: dict[str, Any], date_iso: str) -> dict[str, An
 
     fields = [str(f).replace(" ", "") for f in payload.get("fields", [])]
     rows = payload.get("data") or []
-    if not rows and payload.get("tables"):
+    if not rows and isinstance(payload.get("tables"), list) and payload["tables"]:
         tbl = payload["tables"][0]
-        fields = [str(f).replace(" ", "") for f in tbl.get("fields", [])]
-        rows = tbl.get("data") or []
+        if isinstance(tbl, dict):
+            fields = [str(f).replace(" ", "") for f in tbl.get("fields", [])]
+            rows = tbl.get("data") or []
 
     idx_code = next((i for i, f in enumerate(fields) if "證券代號" in f), 0)
     idx_yield = next((i for i, f in enumerate(fields) if "殖利率" in f), 2)

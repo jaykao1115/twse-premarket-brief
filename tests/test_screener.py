@@ -242,3 +242,73 @@ def test_screener_deduplicates_duplicate_input_stock_codes():
     assert res["rejected_summary"]["swing"].get("duplicate_code", 0) >= 1
 
 
+def test_screener_twtb4u_list_suspended_codes_and_top_level_daytrade_suspended() -> None:
+    """Iter 2 Fix Spec 2: support list twtb4u, dict suspended_codes without by_code, and top-level daytrade_suspended_codes."""
+    base_stocks = {}
+    for i in range(10):
+        code = f"{2310 + i}"
+        is_star = code == "2317"
+        base_stocks[code] = {
+            "code": code,
+            "name": f"測試{code}",
+            "close": 100.0 + i * 5.0,
+            "adv20_twd": 500_000_000.0,
+            "turnover_twd": 900_000_000.0 if is_star else 250_000_000.0,
+            "industry_category": "電子零組件",
+            "industry_rs_20d": 0.01 if is_star else 0.15 - i * 0.005,
+            "inst_flow_5d_adv20": 0.01 if is_star else 0.08 - i * 0.003,
+            "risk_adj_rs_20d": 0.1 if is_star else 1.5 - i * 0.05,
+            "low_vol_20d": -0.05 if is_star else -0.01 - i * 0.001,
+            "anti_chase_5d": 0.50 if is_star else -0.02 - i * 0.002,
+            "inst_net_val_adv20": 0.50 if is_star else 0.01 + i * 0.001,
+            "ft_consensus_strength": 0.50 if is_star else 0.001 * i,
+            "vol_surge_20d": 5.0 if is_star else 1.0 + i * 0.02,
+            "ret_1d": 0.01,
+            "ret_5d": 0.02,
+            "is_limit_up_lock": False,
+        }
+
+    base_facts = {
+        "as_of_date": "2026-11-26",
+        "taiex": {"close": 23200.0, "ma20": 22500.0, "breadth_up": 650, "breadth_down": 250, "bfi82u_foreign_net_twd": 15e9},
+        "us_overnight": {"SOXX": 0.02, "TSM": 0.02, "SPY": 0.01},
+        "stocks": base_stocks,
+    }
+
+    # Sanity check: without suspension, 2317 is selected as a daytrade pick
+    res_unsuspended = screen_from_market_facts(dict(base_facts))
+    assert "2317" in res_unsuspended["daytrade_codes"]
+
+    # Case (a): twtb4u passed as list -> must NOT crash and must exclude 2317 from daytrade
+    res_list = screen_from_market_facts({**base_facts, "twtb4u": ["2317"]})
+    assert "2317" not in res_list["daytrade_codes"]
+
+    # Case (b): twtb4u passed as dict with suspended_codes only (no by_code)
+    res_dict = screen_from_market_facts({**base_facts, "twtb4u": {"suspended_codes": ["2317"]}})
+    assert "2317" not in res_dict["daytrade_codes"]
+
+    # Case (c): top-level daytrade_suspended_codes
+    res_top = screen_from_market_facts({**base_facts, "daytrade_suspended_codes": ["2317"]})
+    assert "2317" not in res_top["daytrade_codes"]
+
+
+def test_screener_disqualified_first_duplicate_row_cannot_be_bypassed() -> None:
+    """Iter 2 Fix Spec 5a: a disqualified first row (e.g. punish) must block a clean duplicate second row."""
+    universe = _make_sample_universe()
+    punish_2317 = dict(
+        universe[0],
+        code="2317",
+        is_punish=True,
+        industry_rs_20d=9.0,
+        inst_flow_5d_adv20=9.0,
+        risk_adj_rs_20d=9.0,
+    )
+    clean_2317 = dict(punish_2317, code=" 2317 ", is_punish=False)
+    res = screen_from_records([punish_2317, clean_2317] + universe, as_of_date="2026-11-26")
+    assert "2317" not in res["swing_codes"]
+    assert "2317" not in res["daytrade_codes"]
+    assert res["rejected_summary"]["swing"].get("punish_disposition", 0) >= 1
+    assert res["rejected_summary"]["swing"].get("duplicate_code", 0) >= 1
+
+
+

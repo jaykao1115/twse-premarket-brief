@@ -224,17 +224,28 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
         re.IGNORECASE,
     )
     table_num_cell_pat = re.compile(r"^(?:NT\$|\$)?\s*(\d+(?:\.\d+)?)\s*元?$", re.IGNORECASE)
+    table_close_cell_pat = re.compile(
+        r"^(?:約\s*)?(?:NT\$|\$)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)(?!\s*%)(?:\s*元)?"
+        r"(?:\s*(?:[\(（][^\)\）]*[\)）]|[+-]\s*\d+(?:\.\d+)?\s*%))*\s*$",
+        re.IGNORECASE,
+    )
     table_divider_cell_pat = re.compile(r"^:?-{2,}:?$")
+    code_header_pat = re.compile(r"(?:代號|代碼|code|symbol|ticker)", re.IGNORECASE)
+    row_code_cell_pat = re.compile(r"^\s*[*`]*([1-9]\d{3})(?!\d|\.\d|[-/.]\d)\b")
     close_header_pat = re.compile(
         r"(?:收盤|最新價|參考價|股價|現價|昨收|價格|close|price)",
         re.IGNORECASE,
     )
     close_header_exclude_pat = re.compile(
-        r"(?:停損|止損|停利|目標|壓力|支撐|分數|評分|score|殖利率|本益比|淨值比|漲跌|報酬|成交|量|額|排名|rank)",
+        r"(?:停損|止損|停利|目標|壓力|支撐|進場|出場|買進|賣出|成本|上限|門檻|突破|跌破|"
+        r"分數|評分|score|殖利率|本益比|淨值比|漲跌|報酬|成交|量|額|排名|rank|"
+        r"stop|loss|target|entry|exit|support|resist|(?<![a-z])(?:sl|tp)(?![a-z]))",
         re.IGNORECASE,
     )
     non_price_header_pat = re.compile(
-        r"(?:分數|評分|score|排名|rank|停損|止損|停利|目標|壓力|支撐|本益比|殖利率|淨值比|漲跌|報酬|成交|量|額|%)",
+        r"(?:分數|評分|score|排名|rank|停損|止損|停利|目標|壓力|支撐|進場|出場|買進|賣出|成本|上限|門檻|突破|跌破|"
+        r"本益比|殖利率|淨值比|漲跌|報酬|成交|量|額|%|"
+        r"stop|loss|target|entry|exit|support|resist|(?<![a-z])(?:sl|tp)(?![a-z]))",
         re.IGNORECASE,
     )
 
@@ -267,7 +278,7 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
             snippet = before_nc
             break
 
-        # 1. 優先比對明確參考價標籤（排除複合非收盤標籤如「停損參考價」）
+        # 收集同列明確參考價標籤（排除複合非收盤標籤如「停損參考價」）
         explicit_vals: list[float] = []
         for pm in explicit_pat.finditer(snippet):
             pre = snippet[max(0, pm.start() - 8) : pm.start()]
@@ -275,15 +286,12 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
                 continue
             try:
                 val = float(pm.group(1))
-                if val > 0:
+                if val > 0 and val not in explicit_vals:
                     explicit_vals.append(val)
             except ValueError:
                 continue
-        if explicit_vals:
-            found.extend(explicit_vals)
-            continue
 
-        # 2. Markdown 表格列（表頭感知 + 同時支援整數與小數價格，命中結構化表格後不再落入 fallback_patterns）
+        # 1. Markdown 表格列優先解析（防止備註欄之明確標籤遮蔽收盤價欄、並阻斷跨列備註污染）
         if "|" in full_line:
             row_cells = _split_md_row(full_line)
             if len(row_cells) >= 2:
@@ -312,6 +320,26 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
                         header_cells = top_cells
 
                 has_matching_header = bool(header_cells and len(header_cells) == len(row_cells))
+
+                # 判斷此列是否屬於其他個股（例如在 2303 列的備註欄提及 2317），若是則跳過不歸屬
+                is_other_stock_row = False
+                if has_matching_header and header_cells is not None:
+                    code_hdr_idxs = [idx for idx, h in enumerate(header_cells) if code_header_pat.search(h)]
+                    if code_hdr_idxs and code_col_idx not in code_hdr_idxs:
+                        for hdr_idx in code_hdr_idxs:
+                            cm_other = re.search(r"(?<!\d)([1-9]\d{3})(?!\d|\.\d|[-/.]\d)", row_cells[hdr_idx])
+                            if cm_other and cm_other.group(1) != code:
+                                is_other_stock_row = True
+                                break
+                if not is_other_stock_row and code_col_idx > 0:
+                    for earlier_idx in range(min(code_col_idx, len(row_cells))):
+                        cm_earlier = row_code_cell_pat.match(row_cells[earlier_idx])
+                        if cm_earlier and cm_earlier.group(1) != code:
+                            is_other_stock_row = True
+                            break
+                if is_other_stock_row:
+                    continue
+
                 table_vals: list[float] = []
                 structured_table_handled = False
 
@@ -326,11 +354,11 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
                     if close_cols:
                         structured_table_handled = True
                         for idx in close_cols:
-                            cell_clean = row_cells[idx].strip("*` ").strip()
-                            cm = table_num_cell_pat.match(cell_clean)
+                            cell_clean = row_cells[idx].replace("*", "").replace("`", "").strip()
+                            cm = table_close_cell_pat.match(cell_clean)
                             if cm:
                                 try:
-                                    val = float(cm.group(1))
+                                    val = float(cm.group(1).replace(",", ""))
                                     if val > 0 and val not in table_vals:
                                         table_vals.append(val)
                                 except ValueError:
@@ -366,9 +394,18 @@ def _extract_mentioned_prices_for_code(markdown_report: str, code: str) -> list[
                             except ValueError:
                                 continue
 
-                if table_vals or structured_table_handled:
-                    found.extend(table_vals)
+                combined_table_vals = list(table_vals)
+                for ev in explicit_vals:
+                    if ev not in combined_table_vals:
+                        combined_table_vals.append(ev)
+                if combined_table_vals or structured_table_handled:
+                    found.extend(combined_table_vals)
                     continue
+
+        # 2. 非表格列優先採用明確參考價標籤
+        if explicit_vals:
+            found.extend(explicit_vals)
+            continue
 
         # 3. 非表格且無明確參考價標籤時，執行備援擷取（排除非收盤關鍵字之 NT$/元）
         line_vals: list[float] = []

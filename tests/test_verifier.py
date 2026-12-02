@@ -303,3 +303,56 @@ def test_verifier_markdown_tables_integer_hallucination_score_before_close_and_s
     res_sl_tp = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_table_sl_tp, max_price=300.0)
     assert res_sl_tp["passed"] is True, res_sl_tp["errors"]
 
+
+def test_verifier_table_cross_row_annotated_close_english_headers_and_explicit_note() -> None:
+    """Iter 2 Fix Spec 1: cross-row mention, annotated close cells, explicit note masking, and EN/ZH non-close headers."""
+    # 1a. Cross-row mention in Notes must not attribute 2303's close (50.0) to 2317 (200.0)
+    md_cross = (
+        "| 代號 | 名稱 | 收盤價 | 備註 |\n"
+        "|---|---|---|---|\n"
+        "| 2303 | 聯電 | 50.0 | 與 2317 連動 |\n"
+        "| 2317 | 鴻海 | 200.0 | AI 伺服器 |\n"
+    )
+    res_cross = verify_watchlist_semantics(_wl(["2317"], ["2303"]), _base_facts(), md_cross)
+    assert res_cross["passed"] is True, res_cross["errors"]
+
+    # 1b. Annotated hallucinated close cell ("120.0 (+2.5%)" / "約 120.0 元") must be caught
+    for bad_cell in ("120.0 (+2.5%)", "約 120.0 元"):
+        md_ann = f"| 代號 | 名稱 | 收盤價 | 停損 |\n|---|---|---|---|\n| 2317 | 鴻海 | {bad_cell} | 115.0 |\n"
+        res_ann = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_ann)
+        assert res_ann["passed"] is False, bad_cell
+        assert any("價格幻覺" in e for e in res_ann["errors"]), bad_cell
+
+    # Pure percentage token in a close column must NOT be misparsed as a close price
+    md_pct_only = "| 代號 | 名稱 | 收盤價 | 備註 |\n|---|---|---|---|\n| 2317 | 鴻海 | +2.5% | 昨收 200.0 |\n"
+    res_pct = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_pct_only)
+    assert res_pct["passed"] is True, res_pct["errors"]
+
+    # 1c. Explicit label in Notes column must NOT mask hallucinated close column
+    md_mask = (
+        "| 代號 | 名稱 | 收盤價 | 備註 |\n"
+        "|---|---|---|---|\n"
+        "| 2317 | 鴻海 | 120.0 | 昨收 200.0 |\n"
+    )
+    res_mask = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_mask)
+    assert res_mask["passed"] is False
+    assert any("價格幻覺" in e for e in res_mask["errors"])
+
+    # 1d. English stop_loss_price/target_price and Chinese 進場價格/出場價格 must not false-fail
+    md_en = (
+        "| code | name | close | stop_loss_price | target_price |\n"
+        "|---|---|---|---|---|\n"
+        "| 2317 | HonHai | 200.0 | 194.0 | 212.0 |\n"
+    )
+    res_en = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_en)
+    assert res_en["passed"] is True, res_en["errors"]
+
+    md_zh = (
+        "| 代號 | 名稱 | 收盤價 | 進場價格 | 出場價格 |\n"
+        "|---|---|---|---|---|\n"
+        "| 2317 | 鴻海 | 200.0 | 195.0 | 212.0 |\n"
+    )
+    res_zh = verify_watchlist_semantics(_wl(["2317"]), _base_facts(), md_zh)
+    assert res_zh["passed"] is True, res_zh["errors"]
+
+
