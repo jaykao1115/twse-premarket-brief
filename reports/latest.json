@@ -1,11 +1,11 @@
 {
-  "date": "2026-12-04",
-  "markdown": "2026-12-04/台股盤前簡報_2026-12-04.md",
-  "pdf": "2026-12-04/台股盤前簡報_2026-12-04_手機版.pdf",
-  "watchlist": "2026-12-04/watchlist_2026-12-04.json",
+  "date": "2026-12-07",
+  "markdown": "2026-12-07/台股盤前簡報_2026-12-07.md",
+  "pdf": "2026-12-07/台股盤前簡報_2026-12-07_手機版.pdf",
+  "watchlist": "2026-12-07/watchlist_2026-12-07.json",
   "verified": {
     "passed": true,
-    "file_size_bytes": 471060,
+    "file_size_bytes": 459017,
     "page_count": 1,
     "dimensions_pt": "337.92x600.0",
     "dom_overflow_px": 0,
@@ -19,69 +19,91 @@
   "semantic_verified": {
     "passed": true,
     "checked_codes": [
-      "2377",
-      "1503",
-      "1717",
-      "9938",
-      "2353",
       "3045",
-      "2548",
-      "2412"
+      "1229",
+      "2501",
+      "2412",
+      "2597",
+      "8039",
+      "1477",
+      "3715"
     ],
     "price_checks": [
       {
-        "code": "2377",
-        "official_close": 131.5,
-        "mentioned_prices": [],
-        "max_error_pct": 0.0,
-        "within_price_cap": true
-      },
-      {
-        "code": "1503",
-        "official_close": 171.0,
-        "mentioned_prices": [],
-        "max_error_pct": 0.0,
-        "within_price_cap": true
-      },
-      {
-        "code": "1717",
-        "official_close": 56.3,
-        "mentioned_prices": [],
-        "max_error_pct": 0.0,
-        "within_price_cap": true
-      },
-      {
-        "code": "9938",
-        "official_close": 30.8,
-        "mentioned_prices": [],
-        "max_error_pct": 0.0,
-        "within_price_cap": true
-      },
-      {
-        "code": "2353",
-        "official_close": 29.05,
-        "mentioned_prices": [],
-        "max_error_pct": 0.0,
-        "within_price_cap": true
-      },
-      {
         "code": "3045",
-        "official_close": 121.0,
-        "mentioned_prices": [],
+        "official_close": 122.0,
+        "mentioned_prices": [
+          122.0,
+          122.0,
+          120.5
+        ],
+        "max_error_pct": 1.23,
+        "within_price_cap": true
+      },
+      {
+        "code": "1229",
+        "official_close": 40.4,
+        "mentioned_prices": [
+          40.4
+        ],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "2548",
-        "official_close": 96.1,
-        "mentioned_prices": [],
+        "code": "2501",
+        "official_close": 21.65,
+        "mentioned_prices": [
+          21.65
+        ],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
         "code": "2412",
-        "official_close": 159.5,
-        "mentioned_prices": [],
+        "official_close": 161.0,
+        "mentioned_prices": [
+          161.0,
+          161.0,
+          161.0
+        ],
+        "max_error_pct": 0.0,
+        "within_price_cap": true
+      },
+      {
+        "code": "2597",
+        "official_close": 199.0,
+        "mentioned_prices": [
+          199.0,
+          198.5
+        ],
+        "max_error_pct": 0.25,
+        "within_price_cap": true
+      },
+      {
+        "code": "8039",
+        "official_close": 164.5,
+        "mentioned_prices": [
+          164.5
+        ],
+        "max_error_pct": 0.0,
+        "within_price_cap": true
+      },
+      {
+        "code": "1477",
+        "official_close": 255.0,
+        "mentioned_prices": [
+          255.0
+        ],
+        "max_error_pct": 0.0,
+        "within_price_cap": true
+      },
+      {
+        "code": "3715",
+        "official_close": 160.0,
+        "mentioned_prices": [
+          160.0,
+          160.0
+        ],
         "max_error_pct": 0.0,
         "within_price_cap": true
       }
