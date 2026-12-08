@@ -124,6 +124,7 @@ def build_prompt_payload(
     facts: dict[str, Any],
     prev_review: dict[str, Any],
     sheets: dict[str, Any],
+    validation_feedback: list[str] | None = None,
 ) -> str:
     base_prompt = PROMPT_PATH.read_text(encoding="utf-8")
     context = {
@@ -147,6 +148,7 @@ def build_prompt_payload(
 1. 若 `locked_deterministic_candidates` 含有候選股，`watchlist.swing` 與 `watchlist.daytrade` 必須嚴格取自該確定性量化候選清單，並直接引用官方 `MI_INDEX` T-1 收盤價（任何報告價與官方收盤價誤差超過 2%、或官方收盤價 > 300 元、或納入處置股/金融股/ETF/暫停當沖股皆會被系統退件）。
 2. `daytrade` 候選股僅供「高流動性觀察名單／模擬追蹤（watchlist_only / paper-trade）」，必須誠實揭露實證 Locked OOS 淨年化報酬為 -81.17%（受 0.15% 當沖證交稅、手續費與滑價影響），禁止包裝為自動當沖獲利策略。
 3. `watchlist.dedup_codes` 必須精確等於 `swing + daytrade + broker` 之去重聯集，且與 `markdown_report` 文末內嵌 JSON 完全一致。
+4. `watchlist.swing` 與 `watchlist.daytrade` 名單必須**嚴格互斥**（不得有任何重疊代號）；若量化候選清單中的 `daytrade` 標的為空或不敷使用，`daytrade` 應保留空陣列 `[]` 或僅列未出現在 `swing` 之獨立標的，嚴禁將 `swing` 股票複製到 `daytrade`。
 
 {{
   "markdown_report": "完整繁體中文 Markdown 報告（對應 台股盤前簡報_{target_date}.md，文末須含盤前可評分預測欄位、標準觀察股 JSON 與「{DISCLAIMER_TEXT}」）",
@@ -185,7 +187,7 @@ def build_prompt_payload(
   "watchlist": {{
     "date": "{target_date}",
     "swing": ["最多5檔4碼普通股代號"],
-    "daytrade": ["最多3檔4碼普通股代號（僅供觀察名單）"],
+    "daytrade": ["最多3檔4碼普通股代號（僅供觀察名單，嚴禁與 swing 重疊）"],
     "broker": ["可核實之玩股網主力4碼普通股代號，無法確認則空陣列"],
     "dedup_codes": ["去重後最多20檔4碼普通股"]
   }},
@@ -194,11 +196,21 @@ def build_prompt_payload(
 }}
 註：若「AI討論」中有尚未獲答且與今日策略相關之 Claude 問題，才填入 ai_discussion_reply: {{"reply_to_id": "...", "content": "...", "status": "已回覆 或 待Claude回覆"}}；否則設為 null。
 """
+    feedback_section = ""
+    if validation_feedback:
+        bullets = "\n".join(f"- {err}" for err in validation_feedback)
+        feedback_section = (
+            "\n\n【前次產出驗收失敗修正指令（務必全數修正，否則系統將再次退件）】\n"
+            f"{bullets}\n"
+            "請逐項修正上述錯誤，並確保 `watchlist`、`markdown_report` 文末內嵌 JSON 與 `mobile_card` 完全一致且嚴格遵守所有硬性護欄。\n"
+        )
+
     return (
         f"{base_prompt}\n\n"
         f"=== 今日 ({target_date}) 系統蒐集之已確認事實與背景資料 (JSON) ===\n"
         f"{json.dumps(context, ensure_ascii=False, indent=2)}\n\n"
         f"{output_contract}"
+        f"{feedback_section}"
     )
 
 
@@ -282,12 +294,19 @@ def generate_premarket_analysis(
     facts: dict[str, Any],
     prev_review: dict[str, Any],
     sheets: dict[str, Any],
+    validation_feedback: list[str] | None = None,
 ) -> dict[str, Any]:
     """透過 Gemini REST API 執行盤前深度分析，支援多模型自動備援與搜尋配額降級。"""
     if not settings.gemini_api_key:
         raise RuntimeError("缺少 GEMINI_API_KEY，無法呼叫 Gemini API（若僅做本地測試請加 --sample）")
 
-    prompt_text = build_prompt_payload(target_date, facts, prev_review, sheets)
+    prompt_text = build_prompt_payload(
+        target_date,
+        facts,
+        prev_review,
+        sheets,
+        validation_feedback=validation_feedback,
+    )
     models = settings.gemini_models or (settings.gemini_model,)
     grounding_modes = [True, False] if settings.gemini_use_search_grounding else [False]
 
@@ -323,6 +342,11 @@ def generate_premarket_analysis(
                         continue
                     break
                 except (ValueError, json.JSONDecodeError) as exc:
+                    if attempt == 1:
+                        msg = f"[{model_name}/{mode_label} #{attempt}] 回應解析失敗，重試同一模型：{exc}"
+                        print(f"  ⚠️ {msg}")
+                        errors_log.append(msg)
+                        continue
                     msg = f"[{model_name}/{mode_label} #{attempt}] 回應解析失敗，切換下一個備援模型重試：{exc}"
                     print(f"  ⚠️ {msg}")
                     errors_log.append(msg)
