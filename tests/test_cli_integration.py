@@ -115,3 +115,192 @@ def test_cli_aborts_when_semantic_verification_fails(tmp_path: Path):
 
     assert rc == 1
     assert not (reports_dir / "latest.json").exists()
+
+
+def test_build_prompt_payload_includes_disjoint_rule_and_validation_feedback():
+    facts = {"target_date": "2026-12-08"}
+    prompt = build_prompt_payload(
+        "2026-12-08",
+        facts,
+        {"found": False},
+        {"status": "ok"},
+        validation_feedback=["[語意驗證] Swing 與 Daytrade 名單重疊：1229, 2597"],
+    )
+    assert "嚴格互斥" in prompt
+    assert "前次產出驗收失敗修正指令" in prompt
+    assert "Swing 與 Daytrade 名單重疊：1229, 2597" in prompt
+
+
+def test_cli_retries_with_feedback_and_succeeds_after_semantic_overlap(tmp_path: Path):
+    reports_dir = tmp_path / "reports"
+    scratch_dir = tmp_path / ".tmp"
+
+    def fake_render(card: dict, output_pdf: Path, preview_png: Path) -> dict:
+        output_pdf.parent.mkdir(parents=True, exist_ok=True)
+        _write_minimal_9x16_pdf(output_pdf)
+        Image.new("RGB", (450, 800), color=(20, 24, 38)).save(preview_png)
+        return {"dom_overflow_px": 0}
+
+    overlap_analysis = {
+        "markdown_report": "- 1229 聯華 收盤價：40.7 元\n",
+        "mobile_card": {"date": "2026-12-08", "title": "台股盤前簡報"},
+        "watchlist": {
+            "date": "2026-12-08",
+            "swing": ["1229"],
+            "daytrade": ["1229"],
+            "broker": [],
+            "dedup_codes": ["1229"],
+        },
+    }
+    fixed_analysis = {
+        "markdown_report": "- 1229 聯華 收盤價：40.7 元\n",
+        "mobile_card": {"date": "2026-12-08", "title": "台股盤前簡報"},
+        "watchlist": {
+            "date": "2026-12-08",
+            "swing": ["1229"],
+            "daytrade": [],
+            "broker": [],
+            "dedup_codes": ["1229"],
+        },
+    }
+    facts = {
+        "target_date": "2026-12-08",
+        "mi_index": {"stocks": {"1229": {"code": "1229", "close": 40.7}}},
+    }
+
+    with (
+        patch.object(main_mod, "REPORTS_DIR", reports_dir),
+        patch.object(main_mod, "SCRATCH_DIR", scratch_dir),
+        patch.object(main_mod, "render_mobile_pdf", side_effect=fake_render),
+        patch.object(main_mod, "load_previous_postmarket_review", return_value={"found": False}),
+        patch.object(main_mod, "read_shared_strategy_sheets", return_value={"status": "offline"}),
+        patch.object(main_mod, "collect_all_premarket_facts", return_value=facts),
+        patch.object(
+            main_mod,
+            "generate_premarket_analysis",
+            side_effect=[overlap_analysis, fixed_analysis],
+        ) as mock_gen,
+        patch.object(main_mod, "send_telegram_error_alert") as mock_alert,
+        patch.object(sys, "argv", ["src.main", "--date", "2026-12-08", "--dry-run"]),
+    ):
+        rc = main_mod.main()
+
+    assert rc == 0
+    assert mock_gen.call_count == 2
+    second_call_kwargs = mock_gen.call_args_list[1].kwargs
+    assert "validation_feedback" in second_call_kwargs
+    assert any("名單重疊" in item for item in second_call_kwargs["validation_feedback"])
+    mock_alert.assert_not_called()
+    assert (reports_dir / "latest.json").exists()
+
+
+def test_cli_sends_telegram_error_alert_when_retries_exhausted(tmp_path: Path):
+    reports_dir = tmp_path / "reports"
+    scratch_dir = tmp_path / ".tmp"
+
+    def fake_render(card: dict, output_pdf: Path, preview_png: Path) -> dict:
+        output_pdf.parent.mkdir(parents=True, exist_ok=True)
+        _write_minimal_9x16_pdf(output_pdf)
+        Image.new("RGB", (450, 800), color=(20, 24, 38)).save(preview_png)
+        return {"dom_overflow_px": 0}
+
+    bad_analysis = {
+        "markdown_report": "- 1229 聯華 收盤價：40.7 元\n",
+        "mobile_card": {"date": "2026-12-08", "title": "台股盤前簡報"},
+        "watchlist": {
+            "date": "2026-12-08",
+            "swing": ["1229"],
+            "daytrade": ["1229"],
+            "broker": [],
+            "dedup_codes": ["1229"],
+        },
+    }
+    facts = {
+        "target_date": "2026-12-08",
+        "mi_index": {"stocks": {"1229": {"code": "1229", "close": 40.7}}},
+    }
+
+    with (
+        patch.object(main_mod, "REPORTS_DIR", reports_dir),
+        patch.object(main_mod, "SCRATCH_DIR", scratch_dir),
+        patch.object(main_mod, "render_mobile_pdf", side_effect=fake_render),
+        patch.object(main_mod, "load_previous_postmarket_review", return_value={"found": False}),
+        patch.object(main_mod, "read_shared_strategy_sheets", return_value={"status": "offline"}),
+        patch.object(main_mod, "collect_all_premarket_facts", return_value=facts),
+        patch.object(main_mod, "generate_premarket_analysis", return_value=bad_analysis) as mock_gen,
+        patch.object(
+            main_mod,
+            "send_telegram_error_alert",
+            return_value={"sent": True, "message_id": 101},
+        ) as mock_alert,
+        patch.object(sys, "argv", ["src.main", "--date", "2026-12-08"]),
+    ):
+        rc = main_mod.main()
+
+    assert rc == 1
+    assert mock_gen.call_count == main_mod.MAX_ANALYSIS_ATTEMPTS
+    mock_alert.assert_called_once()
+    assert mock_alert.call_args.kwargs["stage"] == "觀察股語意驗證"
+    assert "名單重疊" in mock_alert.call_args.kwargs["reason"]
+
+
+def test_cli_sends_telegram_error_alert_on_unexpected_exception(tmp_path: Path):
+    reports_dir = tmp_path / "reports"
+    scratch_dir = tmp_path / ".tmp"
+
+    with (
+        patch.object(main_mod, "REPORTS_DIR", reports_dir),
+        patch.object(main_mod, "SCRATCH_DIR", scratch_dir),
+        patch.object(main_mod, "load_previous_postmarket_review", return_value={"found": False}),
+        patch.object(main_mod, "read_shared_strategy_sheets", return_value={"status": "offline"}),
+        patch.object(main_mod, "collect_all_premarket_facts", return_value={"target_date": "2026-12-08"}),
+        patch.object(
+            main_mod,
+            "generate_premarket_analysis",
+            side_effect=RuntimeError("所有 Gemini 模型均呼叫或解析失敗：HTTP 503"),
+        ),
+        patch.object(
+            main_mod,
+            "send_telegram_error_alert",
+            return_value={"sent": True, "message_id": 102},
+        ) as mock_alert,
+        patch.object(sys, "argv", ["src.main", "--date", "2026-12-08"]),
+    ):
+        rc = main_mod.main()
+
+    assert rc == 1
+    mock_alert.assert_called_once()
+    assert mock_alert.call_args.kwargs["stage"] == "排程執行例外"
+    assert "HTTP 503" in mock_alert.call_args.kwargs["reason"]
+
+
+def test_send_telegram_error_alert_formats_message():
+    from src.config import load_settings
+    from src.notifiers import telegram as tg_mod
+
+    settings = load_settings()
+    settings_with_tg = type(settings)(
+        **{
+            **settings.__dict__,
+            "telegram_bot_token": "dummy-token",
+            "telegram_chat_id": "123456",
+        }
+    )
+
+    with patch.object(tg_mod, "_post_json", return_value={"ok": True, "result": {"message_id": 99}}) as mock_post:
+        res = tg_mod.send_telegram_error_alert(
+            settings=settings_with_tg,
+            target_date="2026-12-08",
+            stage="觀察股語意驗證",
+            reason="Swing 與 Daytrade 名單重疊：1229",
+            run_url="https://github.com/jaykao1115/twse-premarket-brief/actions/runs/47954422294",
+        )
+
+    assert res == {"sent": True, "message_id": 99}
+    sent_payload = mock_post.call_args[0][1]
+    assert sent_payload["chat_id"] == "123456"
+    assert "2026-12-08" in sent_payload["text"]
+    assert "觀察股語意驗證" in sent_payload["text"]
+    assert "Swing 與 Daytrade 名單重疊" in sent_payload["text"]
+    assert "47954422294" in sent_payload["text"]
+

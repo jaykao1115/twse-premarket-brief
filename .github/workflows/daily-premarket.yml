@@ -1,10 +1,10 @@
-name: Daily TWSE Pre-Market Brief (07:45 TST)
+name: Daily TWSE Pre-Market Brief (06:30 TST)
 
 on:
   schedule:
-    # 備援排程：避開 00:00 UTC 全球塞車尖峰（UTC 週日～週四 23:41 = 台灣時間週一～週五 07:41 TST，約 07:45 送達）
-    # 若已透過 Cloudflare Worker / cron-job.org 呼叫 workflow_dispatch 準點產出，此備援排程會自動略過不重複推播
-    - cron: '41 23 * * 0-4'
+    # 提早至 06:30 TST（UTC 週日～週四 22:30）執行，避開美盤後與 00:00 UTC 全球尖峰負載（此時美股與臺指夜盤皆已收盤）
+    # 若已透過外部排程呼叫 workflow_dispatch 準點產出，此排程會自動略過不重複推播
+    - cron: '30 22 * * 0-4'
   workflow_dispatch:
     inputs:
       target_date:
