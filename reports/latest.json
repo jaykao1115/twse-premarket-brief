@@ -1,11 +1,11 @@
 {
-  "date": "2026-12-16",
-  "markdown": "2026-12-16/台股盤前簡報_2026-12-16.md",
-  "pdf": "2026-12-16/台股盤前簡報_2026-12-16_手機版.pdf",
-  "watchlist": "2026-12-16/watchlist_2026-12-16.json",
+  "date": "2026-12-17",
+  "markdown": "2026-12-17/台股盤前簡報_2026-12-17.md",
+  "pdf": "2026-12-17/台股盤前簡報_2026-12-17_手機版.pdf",
+  "watchlist": "2026-12-17/watchlist_2026-12-17.json",
   "verified": {
     "passed": true,
-    "file_size_bytes": 469530,
+    "file_size_bytes": 468084,
     "page_count": 1,
     "dimensions_pt": "337.92x600.0",
     "dom_overflow_px": 0,
@@ -19,44 +19,68 @@
   "semantic_verified": {
     "passed": true,
     "checked_codes": [
-      "2474",
-      "2412",
-      "1215",
-      "1232",
-      "1773"
+      "8422",
+      "1477",
+      "7749",
+      "3413",
+      "4551",
+      "2385",
+      "8112",
+      "8454"
     ],
     "price_checks": [
       {
-        "code": "2474",
-        "official_close": 202.5,
+        "code": "8422",
+        "official_close": 23.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "2412",
-        "official_close": 172.5,
+        "code": "1477",
+        "official_close": 276.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "1215",
-        "official_close": 106.0,
+        "code": "7749",
+        "official_close": 238.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "1232",
-        "official_close": 172.0,
+        "code": "3413",
+        "official_close": 228.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "1773",
-        "official_close": 130.0,
+        "code": "4551",
+        "official_close": 119.5,
+        "mentioned_prices": [],
+        "max_error_pct": 0.0,
+        "within_price_cap": true
+      },
+      {
+        "code": "2385",
+        "official_close": 93.8,
+        "mentioned_prices": [],
+        "max_error_pct": 0.0,
+        "within_price_cap": true
+      },
+      {
+        "code": "8112",
+        "official_close": 75.0,
+        "mentioned_prices": [],
+        "max_error_pct": 0.0,
+        "within_price_cap": true
+      },
+      {
+        "code": "8454",
+        "official_close": 199.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
