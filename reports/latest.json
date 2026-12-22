@@ -1,11 +1,11 @@
 {
-  "date": "2026-12-22",
-  "markdown": "2026-12-22/台股盤前簡報_2026-12-22.md",
-  "pdf": "2026-12-22/台股盤前簡報_2026-12-22_手機版.pdf",
-  "watchlist": "2026-12-22/watchlist_2026-12-22.json",
+  "date": "2026-12-23",
+  "markdown": "2026-12-23/台股盤前簡報_2026-12-23.md",
+  "pdf": "2026-12-23/台股盤前簡報_2026-12-23_手機版.pdf",
+  "watchlist": "2026-12-23/watchlist_2026-12-23.json",
   "verified": {
     "passed": true,
-    "file_size_bytes": 461379,
+    "file_size_bytes": 449945,
     "page_count": 1,
     "dimensions_pt": "337.92x600.0",
     "dom_overflow_px": 0,
@@ -19,60 +19,60 @@
   "semantic_verified": {
     "passed": true,
     "checked_codes": [
-      "2535",
-      "2540",
-      "1504",
-      "2412",
-      "9945",
-      "2006",
-      "8454"
+      "6605",
+      "9938",
+      "2504",
+      "6467",
+      "2201",
+      "9939",
+      "6166"
     ],
     "price_checks": [
       {
-        "code": "2535",
-        "official_close": 90.6,
+        "code": "6605",
+        "official_close": 135.5,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "2540",
-        "official_close": 48.35,
+        "code": "9938",
+        "official_close": 31.4,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "1504",
-        "official_close": 60.0,
+        "code": "2504",
+        "official_close": 32.8,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "2412",
-        "official_close": 172.5,
+        "code": "6467",
+        "official_close": 210.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "9945",
-        "official_close": 25.55,
+        "code": "2201",
+        "official_close": 24.3,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "2006",
-        "official_close": 87.9,
+        "code": "9939",
+        "official_close": 136.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
       },
       {
-        "code": "8454",
-        "official_close": 222.5,
+        "code": "6166",
+        "official_close": 135.0,
         "mentioned_prices": [],
         "max_error_pct": 0.0,
         "within_price_cap": true
