@@ -173,27 +173,10 @@ def check_taiwan_trading_day(
     target_date: str,
     known_holidays: set[str] | None = None,
 ) -> dict[str, Any]:
-    """檢查目標日期是否為台灣股市交易日（排除週末與已知國定假日）。"""
-    dt = datetime.strptime(target_date, "%Y-%m-%d")
-    weekday = dt.weekday()
-    is_weekend = weekday >= 5
-    holidays = known_holidays or set()
-    is_holiday = target_date in holidays
-    is_trading_day = not (is_weekend or is_holiday)
-    if is_weekend:
-        reason = "週末休市"
-    elif is_holiday:
-        reason = "國定假日休市"
-    else:
-        reason = "正常交易日"
-    return {
-        "target_date": target_date,
-        "weekday": weekday,
-        "is_weekend": is_weekend,
-        "is_holiday": is_holiday,
-        "is_trading_day": is_trading_day,
-        "reason": reason,
-    }
+    """檢查目標日期是否為台灣股市交易日（委派至 TWSE 官方開休市行事曆檢核模組）。"""
+    from src.collectors.trading_calendar import check_twse_trading_day
+
+    return check_twse_trading_day(target_date, known_holidays=known_holidays)
 
 
 def fetch_finmind_us_quote(

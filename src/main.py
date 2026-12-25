@@ -22,7 +22,7 @@ from typing import Any
 from src.ai.analyzer import build_verification_sample, generate_premarket_analysis
 from src.collectors.chip_panel import build_chip_history_panel
 from src.collectors.history_loader import load_previous_postmarket_review
-from src.collectors.market_data import collect_all_premarket_facts
+from src.collectors.market_data import check_taiwan_trading_day, collect_all_premarket_facts
 from src.collectors.sheets_client import append_ai_discussion_row, read_shared_strategy_sheets
 from src.config import REPORTS_DIR, SCRATCH_DIR, Settings, load_settings, output_filenames, taipei_now
 from src.notifiers.gdrive import upload_to_gdrive
@@ -80,12 +80,27 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="僅產出與驗證檔案，不推播 Telegram、不寫入 Google 試算表與 Drive",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="強制執行（略過台股開盤日檢核）",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     target_date: str = args.date
+
+    if not args.force and not args.sample:
+        trading_day = check_taiwan_trading_day(target_date)
+        if not trading_day.get("is_trading_day", True):
+            print(
+                f"[SKIP] {target_date} 台股未開盤（{trading_day.get('reason', '休市')}，"
+                f"來源：{trading_day.get('source', 'unknown')}），略過本日盤前簡報排程。"
+            )
+            return 0
+
     settings = load_settings()
     names = output_filenames(target_date)
 
