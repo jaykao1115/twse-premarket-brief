@@ -311,4 +311,100 @@ def test_screener_disqualified_first_duplicate_row_cannot_be_bypassed() -> None:
     assert res["rejected_summary"]["swing"].get("duplicate_code", 0) >= 1
 
 
+def test_default_winning_strategy_m3_weights_and_guardrails() -> None:
+    from src.quant.screener import DEFAULT_WINNING_STRATEGY
+
+    sw_factors = DEFAULT_WINNING_STRATEGY["swing_strategy"]["factors"]
+    dt_factors = DEFAULT_WINNING_STRATEGY["daytrade_strategy"]["factors"]
+    assert math.isclose(sum(sw_factors.values()), 1.0, abs_tol=1e-9)
+    assert math.isclose(sum(dt_factors.values()), 1.0, abs_tol=1e-9)
+    assert sw_factors == {
+        "industry_rs_20d": 0.22,
+        "main_force_accum_5d_adv20": 0.23,
+        "whale_accum_tdcc": 0.18,
+        "inst_flow_5d_adv20": 0.10,
+        "risk_adj_rs_20d": 0.15,
+        "low_vol_20d": 0.12,
+    }
+    assert dt_factors == {
+        "anti_chase_5d": 0.25,
+        "main_force_accum_5d_adv20": 0.20,
+        "inst_net_val_adv20": 0.20,
+        "ft_consensus_strength": 0.15,
+        "whale_accum_tdcc": 0.05,
+        "vol_surge_20d": 0.15,
+    }
+    assert DEFAULT_WINNING_STRATEGY["universe_guardrails"]["max_price"] == 300.0
+    assert DEFAULT_WINNING_STRATEGY["daytrade_strategy"]["deploy_recommendation"] == "watchlist_only_no_auto_trade"
+
+
+def test_screener_with_chip_panel_factors_and_anomaly_exclusion() -> None:
+    stocks = {}
+    panel_stocks = {}
+    for i in range(8):
+        code = f"{2310 + i}"
+        is_top = code == "2317"
+        is_anom = code == "2316"
+        stocks[code] = {
+            "code": code,
+            "name": f"股{code}",
+            "close": 100.0,
+            "turnover_twd": 300_000_000.0,
+            "ret_1d": 0.01,
+            "industry_category": "電子零組件",
+            "is_limit_up_lock": False,
+        }
+        panel_stocks[code] = {
+            "adv20_twd": 250_000_000.0,
+            "ret_5d": 0.02,
+            "ret_20d": 0.05,
+            "anti_chase_5d": -0.02,
+            "vol_20d": 0.015,
+            "low_vol_20d": -0.015,
+            "risk_adj_rs_20d": 1.0,
+            "industry_rs_20d": 0.05,
+            "vol_surge_20d": 1.2,
+            "inst_flow_5d_adv20": 0.02,
+            "mf_5d_lots": 5000.0 if is_top else 200.0 * i,
+            "mf_5d_net_val": 500_000_000.0 if is_top else 20_000_000.0 * i,
+            "mf_streak_days": 5 if is_top else 1,
+            "mf_buy_days_5d": 5 if is_top else 2,
+            "mg_5d_diff_lots": -300.0 if is_top else 50.0,
+            "whale_400_cum_diff_pp": 55.0 if is_anom else (3.5 if is_top else 0.1 * i),
+            "whale_400_cum_lots": 99999 if is_anom else (4200 if is_top else 100 * i),
+            "whale_1000_cum_diff_pp": 50.0 if is_anom else (2.0 if is_top else 0.05 * i),
+            "retail_lt50_cum_diff_pp": -50.0 if is_anom else (-1.5 if is_top else 0.0),
+            "tdcc_is_anomaly": is_anom,
+        }
+
+    facts = {
+        "anchor_trade_date": "2026-12-17",
+        "taiex": {"close": 23200.0, "ma20": 22500.0, "breadth_up": 650, "breadth_down": 250, "bfi82u_foreign_net_twd": 15e9},
+        "us_overnight": {"SOXX": 0.01, "TSM": 0.01, "SPY": 0.01},
+        "mi_index": {"stocks": stocks},
+    }
+    res = screen_from_market_facts(facts, chip_panel={"stocks": panel_stocks})
+    assert res["metadata"]["degraded_factors"] == []
+    top = res["swing"][0]
+    assert top["code"] == "2317"
+    assert top["main_force_5d_lots"] == 5000.0
+    assert top["main_force_streak_days"] == 5
+    assert top["whale_400_cum_diff_pp"] == 3.5
+    assert top["whale_400_cum_lots"] == 4200
+    assert "main_force_accum_5d_adv20" in top["factor_zscores"]
+    assert "whale_accum_tdcc" in top["factor_zscores"]
+
+    # Anomalous stock 2316 must NOT receive whale_accum_tdcc z-score or whale metadata
+    by_code = {p["code"]: p for p in res["swing"]}
+    if "2316" in by_code:
+        assert "whale_accum_tdcc" not in by_code["2316"]["factor_zscores"]
+        assert by_code["2316"]["whale_400_cum_diff_pp"] is None
+        assert by_code["2316"]["whale_400_cum_lots"] is None
+
+    # Watchlist string-array compatibility check (for twse-daytrade-dashboard)
+    assert all(isinstance(c, str) for c in res["swing_codes"])
+    assert all(isinstance(c, str) for c in res["daytrade_codes"])
+
+
+
 

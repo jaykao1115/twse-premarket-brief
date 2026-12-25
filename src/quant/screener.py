@@ -18,6 +18,10 @@ from pathlib import Path
 from statistics import NormalDist
 from typing import Any
 
+from src.collectors.chip_panel import (
+    compute_main_force_accum_5d_adv20,
+    compute_whale_accum_tdcc,
+)
 from src.config import (
     FINANCIAL_CATEGORIES,
     KNOWN_FINANCIAL_CODES,
@@ -50,10 +54,12 @@ DEFAULT_WINNING_STRATEGY: dict[str, Any] = {
         "deploy_recommendation": "deploy_with_caution",
         "normalization": "cross_sectional_rank_gaussian",
         "factors": {
-            "industry_rs_20d": 0.30,
-            "inst_flow_5d_adv20": 0.25,
-            "risk_adj_rs_20d": 0.25,
-            "low_vol_20d": 0.20,
+            "industry_rs_20d": 0.22,
+            "main_force_accum_5d_adv20": 0.23,
+            "whale_accum_tdcc": 0.18,
+            "inst_flow_5d_adv20": 0.10,
+            "risk_adj_rs_20d": 0.15,
+            "low_vol_20d": 0.12,
         },
         "anti_chase_filters": {
             "max_ret_1d": 0.06,
@@ -134,10 +140,12 @@ DEFAULT_WINNING_STRATEGY: dict[str, Any] = {
         ),
         "normalization": "cross_sectional_rank_gaussian",
         "factors": {
-            "anti_chase_5d": 0.30,
-            "inst_net_val_adv20": 0.25,
-            "ft_consensus_strength": 0.25,
-            "vol_surge_20d": 0.20,
+            "anti_chase_5d": 0.25,
+            "main_force_accum_5d_adv20": 0.20,
+            "inst_net_val_adv20": 0.20,
+            "ft_consensus_strength": 0.15,
+            "whale_accum_tdcc": 0.05,
+            "vol_surge_20d": 0.15,
         },
         "anti_chase_filters": {
             "max_ret_1d": 0.05,
@@ -437,6 +445,51 @@ def _enrich_record_factors(records: list[dict[str, Any]]) -> tuple[list[dict[str
             if ind in ind_mean:
                 rec["industry_rs_20d"] = ind_mean[ind]
 
+        # Active Main-Force 5D Accumulation normalized by ADV20
+        if not _is_finite(rec.get("main_force_accum_5d_adv20")):
+            if _is_finite(rec.get("mf_5d_net_val")) and adv20 and adv20 > 0:
+                rec["main_force_accum_5d_adv20"] = compute_main_force_accum_5d_adv20(
+                    float(rec["mf_5d_net_val"]),
+                    adv20,
+                    mf_streak_days=int(rec.get("mf_streak_days") or 0),
+                    mf_buy_days_5d=int(rec.get("mf_buy_days_5d") or 0),
+                    mg_5d_diff_lots=(
+                        float(rec["mg_5d_diff_lots"]) if _is_finite(rec.get("mg_5d_diff_lots")) else None
+                    ),
+                    mf_5d_lots=float(rec.get("mf_5d_lots") or 0.0),
+                )
+            elif close and adv20 and adv20 > 0:
+                if _is_finite(rec.get("dealer_self_net_shares")):
+                    mf_1d_sh = (
+                        (float(rec["foreign_net_shares"]) if _is_finite(rec.get("foreign_net_shares")) else 0.0)
+                        + (float(rec["trust_net_shares"]) if _is_finite(rec.get("trust_net_shares")) else 0.0)
+                        + float(rec["dealer_self_net_shares"])
+                    )
+                    rec["main_force_accum_5d_adv20"] = (mf_1d_sh * close) / adv20
+                    degraded.add("main_force_accum_5d_adv20(1d_proxy)")
+                elif _is_finite(rec.get("dealer_net_shares")) and _is_finite(rec.get("dealer_hedge_net_shares")):
+                    mf_1d_sh = (
+                        (float(rec["foreign_net_shares"]) if _is_finite(rec.get("foreign_net_shares")) else 0.0)
+                        + (float(rec["trust_net_shares"]) if _is_finite(rec.get("trust_net_shares")) else 0.0)
+                        + (float(rec["dealer_net_shares"]) - float(rec["dealer_hedge_net_shares"]))
+                    )
+                    rec["main_force_accum_5d_adv20"] = (mf_1d_sh * close) / adv20
+                    degraded.add("main_force_accum_5d_adv20(1d_proxy)")
+                elif _is_finite(rec.get("inst_total_net_shares")):
+                    rec["main_force_accum_5d_adv20"] = (float(rec["inst_total_net_shares"]) * close) / adv20
+                    degraded.add("main_force_accum_5d_adv20(1d_proxy)")
+
+        # PIT TDCC Major-Holder Whale Accumulation (strictly skip corporate-action anomalies)
+        if bool(rec.get("tdcc_is_anomaly", False)):
+            rec["whale_accum_tdcc"] = None
+        elif not _is_finite(rec.get("whale_accum_tdcc")) and _is_finite(rec.get("whale_400_cum_diff_pp")):
+            rec["whale_accum_tdcc"] = compute_whale_accum_tdcc(
+                float(rec["whale_400_cum_diff_pp"]),
+                float(rec["whale_1000_cum_diff_pp"]) if _is_finite(rec.get("whale_1000_cum_diff_pp")) else 0.0,
+                float(rec["retail_lt50_cum_diff_pp"]) if _is_finite(rec.get("retail_lt50_cum_diff_pp")) else 0.0,
+                is_anomaly=False,
+            )
+
         enriched.append(rec)
 
     return enriched, sorted(degraded)
@@ -569,6 +622,20 @@ def _score_and_select(
             rejected["below_min_score_threshold"] = rejected.get("below_min_score_threshold", 0) + 1
             continue
 
+        is_tdcc_anom = bool(rec.get("tdcc_is_anomaly", False))
+        mf_5d_lots_val = (
+            rec.get("mf_5d_lots")
+            if _is_finite(rec.get("mf_5d_lots"))
+            else rec.get("main_force_5d_lots")
+        )
+        mf_streak_val = (
+            rec.get("mf_streak_days")
+            if _is_finite(rec.get("mf_streak_days"))
+            else rec.get("main_force_streak_days")
+        )
+        w400_pp_val = None if is_tdcc_anom else rec.get("whale_400_cum_diff_pp")
+        w400_lots_val = None if is_tdcc_anom else rec.get("whale_400_cum_lots")
+
         scored.append(
             {
                 "code": code,
@@ -582,6 +649,10 @@ def _score_and_select(
                 "is_notice": bool(rec.get("is_notice", False)),
                 "strategy_id": strategy_cfg.get("strategy_id"),
                 "holding_days": strategy_cfg.get("holding_days"),
+                "main_force_5d_lots": round(float(mf_5d_lots_val), 2) if _is_finite(mf_5d_lots_val) else None,
+                "main_force_streak_days": int(float(mf_streak_val)) if _is_finite(mf_streak_val) else None,
+                "whale_400_cum_diff_pp": round(float(w400_pp_val), 4) if _is_finite(w400_pp_val) else None,
+                "whale_400_cum_lots": int(round(float(w400_lots_val))) if _is_finite(w400_lots_val) else None,
             }
         )
 
@@ -664,8 +735,9 @@ def screen_from_market_facts(
     history_records: list[dict[str, Any]] | None = None,
     strategy_spec: dict[str, Any] | None = None,
     include_regime_gated_swing: bool = False,
+    chip_panel: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """從 collect_all_premarket_facts() 的市場事實（或額外歷史紀錄）建構 T-1 個股表並執行篩選。"""
+    """從 collect_all_premarket_facts() 的市場事實（或額外歷史紀錄／籌碼面板）建構 T-1 個股表並執行篩選。"""
     regime = compute_regime_state(market_facts)
     as_of_date = str(
         market_facts.get("anchor_trade_date")
@@ -702,6 +774,13 @@ def screen_from_market_facts(
     else:
         mi_stocks = {}
 
+    panel = chip_panel if isinstance(chip_panel, dict) else (
+        market_facts.get("chip_panel") if isinstance(market_facts.get("chip_panel"), dict) else None
+    )
+    panel_stocks: dict[str, dict[str, Any]] = (
+        panel.get("stocks") if (isinstance(panel, dict) and isinstance(panel.get("stocks"), dict)) else {}
+    )
+
     t86_map = (market_facts.get("twse_t86_latest") or {}).get("by_code") or {}
     bwibbu_map = (market_facts.get("bwibbu") or {}).get("by_code") or {}
     raw_twtb4u = market_facts.get("twtb4u")
@@ -734,6 +813,33 @@ def screen_from_market_facts(
         notice_codes.update(str(c).strip() for c in raw_notice if str(c).strip())
     notice_codes.update(str(c).strip() for c in (market_facts.get("notice_codes") or []) if str(c).strip())
 
+    panel_merge_keys = (
+        "adv20_twd",
+        "ret_5d",
+        "ret_20d",
+        "anti_chase_5d",
+        "vol_20d",
+        "low_vol_20d",
+        "risk_adj_rs_20d",
+        "industry_rs_20d",
+        "vol_surge_20d",
+        "inst_flow_5d_adv20",
+        "mf_5d_lots",
+        "mf_5d_net_val",
+        "mf_5d_conc_pct",
+        "mf_buy_days_5d",
+        "mf_streak_days",
+        "mg_5d_diff_lots",
+        "main_force_accum_5d_adv20",
+        "whale_400_cum_diff_pp",
+        "whale_400_cum_lots",
+        "whale_1000_cum_diff_pp",
+        "retail_lt50_cum_diff_pp",
+        "whale_streak_weeks",
+        "tdcc_is_anomaly",
+        "whale_accum_tdcc",
+    )
+
     records: list[dict[str, Any]] = []
     for code, px in mi_stocks.items():
         if not isinstance(px, dict):
@@ -742,6 +848,7 @@ def screen_from_market_facts(
         t86_row = t86_map.get(c) or {}
         val_row = bwibbu_map.get(c) or {}
         dt_row = twtb4u_map.get(c) or {}
+        p_row = panel_stocks.get(c) or {}
 
         rec = dict(px)
         rec.update(
@@ -750,10 +857,10 @@ def screen_from_market_facts(
                 "name": px.get("name") or t86_row.get("name") or "",
                 "close": px.get("close"),
                 "turnover_twd": px.get("turnover_twd"),
-                "adv20_twd": px.get("adv20_twd"),
-                "ret_1d": px.get("ret_1d"),
-                "ret_5d": px.get("ret_5d"),
-                "ret_20d": px.get("ret_20d"),
+                "adv20_twd": px.get("adv20_twd") if px.get("adv20_twd") is not None else p_row.get("adv20_twd"),
+                "ret_1d": px.get("ret_1d") if px.get("ret_1d") is not None else p_row.get("ret_1d"),
+                "ret_5d": px.get("ret_5d") if px.get("ret_5d") is not None else p_row.get("ret_5d"),
+                "ret_20d": px.get("ret_20d") if px.get("ret_20d") is not None else p_row.get("ret_20d"),
                 "is_limit_up_lock": bool(px.get("is_limit_up_lock", False)),
                 "is_limit_down_lock": bool(px.get("is_limit_down_lock", False)),
                 "foreign_net_shares": (
@@ -770,6 +877,16 @@ def screen_from_market_facts(
                     t86_row["dealer_net_shares"]
                     if t86_row.get("dealer_net_shares") is not None
                     else px.get("dealer_net_shares")
+                ),
+                "dealer_self_net_shares": (
+                    t86_row["dealer_self_net_shares"]
+                    if t86_row.get("dealer_self_net_shares") is not None
+                    else px.get("dealer_self_net_shares")
+                ),
+                "dealer_hedge_net_shares": (
+                    t86_row["dealer_hedge_net_shares"]
+                    if t86_row.get("dealer_hedge_net_shares") is not None
+                    else px.get("dealer_hedge_net_shares")
                 ),
                 "inst_total_net_shares": (
                     t86_row["inst_total_net_shares"]
@@ -792,9 +909,12 @@ def screen_from_market_facts(
                 or bool(px.get("daytrade_suspended", False)),
                 "is_punish": (c in punish_codes) or bool(px.get("is_punish", False)),
                 "is_notice": (c in notice_codes) or bool(px.get("is_notice", False)),
-                "industry_category": px.get("industry_category", ""),
+                "industry_category": px.get("industry_category") or p_row.get("industry_category") or "",
             }
         )
+        for pk in panel_merge_keys:
+            if rec.get(pk) is None and pk in p_row and p_row[pk] is not None:
+                rec[pk] = p_row[pk]
         records.append(rec)
 
     return screen_from_records(
@@ -811,6 +931,7 @@ def screen_candidates(
     strategy_spec: dict[str, Any] | None = None,
     history_records: list[dict[str, Any]] | None = None,
     include_regime_gated_swing: bool = False,
+    chip_panel: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """公開確定性選股入口（包裝 screen_from_market_facts，支援標準與扁平 market_facts 結構）。"""
     return screen_from_market_facts(
@@ -818,4 +939,5 @@ def screen_candidates(
         history_records=history_records,
         strategy_spec=strategy_spec,
         include_regime_gated_swing=include_regime_gated_swing,
+        chip_panel=chip_panel,
     )

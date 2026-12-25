@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from src.ai.analyzer import build_verification_sample, generate_premarket_analysis
+from src.collectors.chip_panel import build_chip_history_panel
 from src.collectors.history_loader import load_previous_postmarket_review
 from src.collectors.market_data import collect_all_premarket_facts
 from src.collectors.sheets_client import append_ai_discussion_row, read_shared_strategy_sheets
@@ -108,7 +109,17 @@ def main() -> int:
         else:
             facts = collect_all_premarket_facts(target_date, finmind_token=settings.finmind_token)
             spec = load_strategy_spec(settings.strategy_spec_path or None)
-            facts["quant_screening"] = screen_from_market_facts(facts, strategy_spec=spec)
+            chip_panel = build_chip_history_panel(
+                as_of_date=target_date,
+                mode="premarket",
+                reports_dir=REPORTS_DIR,
+                current_snapshot=facts,
+            )
+            facts["quant_screening"] = screen_from_market_facts(
+                facts,
+                strategy_spec=spec,
+                chip_panel=chip_panel if chip_panel.get("stocks") else None,
+            )
 
         max_attempts = 1 if args.sample else MAX_ANALYSIS_ATTEMPTS
         validation_feedback: list[str] | None = None
