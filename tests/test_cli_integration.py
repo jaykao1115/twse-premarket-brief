@@ -304,3 +304,38 @@ def test_send_telegram_error_alert_formats_message():
     assert "Swing 與 Daytrade 名單重疊" in sent_payload["text"]
     assert "47954422294" in sent_payload["text"]
 
+
+def test_analyzer_timeout_and_daily_premarket_workflow_contracts():
+    import subprocess
+    from src.ai import analyzer as analyzer_mod
+
+    assert analyzer_mod.GEMINI_HTTP_TIMEOUT_SECONDS == 120
+
+    repo_root = Path(__file__).resolve().parent.parent
+    wf_path = repo_root / ".github" / "workflows" / "daily-premarket.yml"
+    proc = subprocess.run(
+        [
+            "ruby",
+            "-ryaml",
+            "-rjson",
+            "-e",
+            "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))",
+            str(wf_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    wf = json.loads(proc.stdout)
+    on_block = wf.get("on") or wf.get(True) or wf.get("true")
+    assert [s["cron"] for s in on_block["schedule"]] == ["47 23 * * 0-4"]
+    assert "skip_if_exists" in on_block["workflow_dispatch"]["inputs"]
+    assert wf["concurrency"] == {"group": "premarket-brief-main", "cancel-in-progress": False}
+
+    raw = wf_path.read_text(encoding="utf-8")
+    assert "git fetch origin main" in raw
+    assert "origin/main:${REL}" in raw
+    assert "git pull --rebase --autostash origin main" in raw
+
+

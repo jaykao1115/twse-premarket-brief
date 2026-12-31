@@ -1,10 +1,10 @@
-name: Daily TWSE Pre-Market Brief (06:30 TST)
+name: Daily TWSE Pre-Market Brief (07:45 TST)
 
 on:
   schedule:
-    # 提早至 06:30 TST（UTC 週日～週四 22:30）執行，避開美盤後與 00:00 UTC 全球尖峰負載（此時美股與臺指夜盤皆已收盤）
-    # 若已透過外部排程呼叫 workflow_dispatch 準點產出，此排程會自動略過不重複推播
-    - cron: '30 22 * * 0-4'
+    # 備援排程（比 Cloudflare Worker 23:41 UTC = 07:41 TST 晚 6 分鐘，避開 :30/:00 整點尖峰且由去重守衛防重複）
+    # UTC 週日～週四 23:47 = 台灣時間週一～週五 07:47 TST
+    - cron: '47 23 * * 0-4'
   workflow_dispatch:
     inputs:
       target_date:
@@ -19,13 +19,21 @@ on:
         description: 'Sample 驗證模式（不呼叫 Gemini API）'
         type: boolean
         default: false
+      skip_if_exists:
+        description: '若當日盤前簡報歸檔已存在則略過（供外部排程防重複）'
+        type: boolean
+        default: false
       force_run:
-        description: '強制執行（略過台股開盤日檢核）'
+        description: '強制執行（略過開盤日與同日去重檢核）'
         type: boolean
         default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: premarket-brief-main
+  cancel-in-progress: false
 
 jobs:
   run-premarket-brief:
@@ -49,13 +57,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check if today's brief already delivered (schedule dedup guard)
+      - name: Check if today's brief already delivered (dedup guard)
         id: dedup
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_DATE_INPUT: ${{ github.event.inputs.target_date }}
+          SKIP_IF_EXISTS_INPUT: ${{ github.event.inputs.skip_if_exists }}
+          FORCE_RUN_INPUT: ${{ github.event.inputs.force_run }}
+          SAMPLE_MODE_INPUT: ${{ github.event.inputs.sample_mode }}
         run: |
-          TODAY=$(date +%Y-%m-%d)
-          if [ "${{ github.event_name }}" = "schedule" ] && [ -f "reports/${TODAY}/watchlist_${TODAY}.json" ]; then
+          CHECK_DATE="${TARGET_DATE_INPUT:-$(date +%Y-%m-%d)}"
+          if [ "$FORCE_RUN_INPUT" = "true" ] || [ "$SAMPLE_MODE_INPUT" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" != "schedule" ] && [ "$SKIP_IF_EXISTS_INPUT" != "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch origin main --depth=1 2>/dev/null || true
+          REL="reports/${CHECK_DATE}/watchlist_${CHECK_DATE}.json"
+          if git cat-file -e "origin/main:${REL}" 2>/dev/null || [ -f "${REL}" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "今日 (${TODAY}) 盤前簡報已由準點排程產出並歸檔，略過 GitHub 備援 schedule 以避免重複推播。"
+            echo "今日 (${CHECK_DATE}) 盤前簡報已歸檔（${REL}），略過重複執行與推播。"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -137,5 +161,6 @@ jobs:
           git add reports/
           if ! git diff --cached --quiet; then
             git commit -m "chore(premarket): archive daily brief $(date +%Y-%m-%d)"
+            git pull --rebase --autostash origin main
             git push
           fi
