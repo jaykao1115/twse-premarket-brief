@@ -334,8 +334,92 @@ def test_analyzer_timeout_and_daily_premarket_workflow_contracts():
     assert wf["concurrency"] == {"group": "premarket-brief-main", "cancel-in-progress": False}
 
     raw = wf_path.read_text(encoding="utf-8")
-    assert "git fetch origin main" in raw
+    assert "+refs/heads/main:refs/remotes/origin/main" in raw
+    assert "git rev-parse --verify origin/main" in raw
     assert "origin/main:${REL}" in raw
     assert "git pull --rebase --autostash origin main" in raw
+
+
+def test_daily_premarket_dedup_does_not_fallback_to_stale_local_after_origin_delete(tmp_path: Path):
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    wf_path = repo_root / ".github" / "workflows" / "daily-premarket.yml"
+    wf_json = subprocess.check_output(
+        [
+            "ruby",
+            "-ryaml",
+            "-rjson",
+            "-e",
+            "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))",
+            str(wf_path),
+        ],
+        text=True,
+    )
+    wf = json.loads(wf_json)
+    dedup_script = next(
+        s["run"] for s in wf["jobs"]["run-premarket-brief"]["steps"] if s.get("id") == "dedup"
+    )
+
+    bare = tmp_path / "origin.git"
+    work = tmp_path / "work"
+    runner = tmp_path / "runner"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "clone", str(bare), str(work)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(work), "config", "user.name", "test"], check=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(work), "checkout", "-b", "main"], check=True, stderr=subprocess.DEVNULL)
+
+    (work / "reports" / "2026-12-31").mkdir(parents=True)
+    (work / "reports" / "2026-12-31" / "watchlist_2026-12-31.json").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "seed"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, stderr=subprocess.DEVNULL)
+
+    subprocess.run(
+        ["git", "clone", "--depth=1", "-b", "main", str(bare), str(runner)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    def run_dedup(tag: str) -> str:
+        gh_out = tmp_path / f"gh_out_{tag}.txt"
+        gh_out.write_text("", encoding="utf-8")
+        env = os.environ.copy()
+        env.update(
+            {
+                "GITHUB_OUTPUT": str(gh_out),
+                "EVENT_NAME": "schedule",
+                "TARGET_DATE_INPUT": "2026-12-31",
+                "SKIP_IF_EXISTS_INPUT": "false",
+                "FORCE_RUN_INPUT": "false",
+                "SAMPLE_MODE_INPUT": "false",
+            }
+        )
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", dedup_script],
+            cwd=str(runner),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"dedup failed: {proc.stdout}\n{proc.stderr}"
+        out = dict(
+            line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line
+        )
+        return out["skip"]
+
+    assert run_dedup("present") == "true"
+
+    # Delete on origin/main after checkout -> runner still has stale local file, must NOT skip
+    subprocess.run(["git", "-C", str(work), "rm", "-r", "reports/2026-12-31"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "delete"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, stderr=subprocess.DEVNULL)
+    assert (runner / "reports" / "2026-12-31" / "watchlist_2026-12-31.json").exists()
+    assert run_dedup("deleted_on_origin") == "false"
+
 
 
